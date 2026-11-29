@@ -1,0 +1,60 @@
+"""Узкие инструменты Стронга (MCP, stdio). Запускается Hermes от пользователя hermes.
+
+Только три действия: поставить задачу, узнать статус, нажать «Стоп».
+Мержа, денег, лимитов, ключей здесь нет и не будет — это решает ядро и владелец.
+"""
+from __future__ import annotations
+
+import json
+import os
+import urllib.request
+
+from mcp.server.fastmcp import FastMCP
+
+CORE = os.environ.get("STRONG_CORE_URL", "http://127.0.0.1:8650")
+KEY = os.environ.get("STRONG_CORE_KEY", "")
+
+mcp = FastMCP("strong")
+
+
+def _call(method: str, path: str, data: dict | None = None) -> dict:
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(CORE + path, data=body, method=method, headers={
+        "Authorization": f"Bearer {KEY}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read() or b"{}")
+        except ValueError:
+            return {"error": f"ядро вернуло {e.code}"}
+    except OSError as e:
+        return {"error": f"ядро недоступно: {type(e).__name__}"}
+
+
+@mcp.tool()
+def create_task(text: str) -> str:
+    """Поставить задачу на программирование в песочнице (облачная задача Claude Code).
+    Используй, только когда владелец явно просит что-то сделать в коде песочницы.
+    Текст — понятное задание: что сделать и как проверить."""
+    r = _call("POST", "/task", {"text": text})
+    return f"Задача {r['task_id']} принята ядром." if "task_id" in r else f"Не принято: {r.get('error')}"
+
+
+@mcp.tool()
+def task_status() -> str:
+    """Текущий режим (работа или СТОП) и последние задачи."""
+    r = _call("GET", "/status")
+    return r.get("text") or f"Ошибка: {r.get('error')}"
+
+
+@mcp.tool()
+def stop_all() -> str:
+    """Немедленно остановить все задачи (СТОП). Возобновить может только владелец."""
+    r = _call("POST", "/stop", {})
+    return f"СТОП. Остановлено задач: {r.get('stopped', 0)}." if "stopped" in r else f"Ошибка: {r.get('error')}"
+
+
+if __name__ == "__main__":
+    mcp.run()

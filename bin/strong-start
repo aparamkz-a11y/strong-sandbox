@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Запуск Hermes (пользователь hermes, без секретов) и ядра (единственный получатель Telegram).
+set -euo pipefail
+REPO_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+STATE="${STRONG_STATE:-$HOME/.strong-local}"
+HERMES_HOME=/home/hermes
+
+if ! pgrep -u hermes -f "hermes gateway" >/dev/null; then
+  sudo -u hermes -H env -i HOME=$HERMES_HOME PATH=$HERMES_HOME/venv/bin:/usr/bin:/bin LANG=C.UTF-8 \
+    bash -c 'cd ~ && setsid -f hermes gateway >> ~/gateway.log 2>&1 < /dev/null' > /dev/null 2>&1
+fi
+printf "Hermes запускается"
+for _ in $(seq 1 60); do
+  curl -fsS -m 2 http://127.0.0.1:8642/health >/dev/null 2>&1 && break
+  sleep 2; printf "."
+done
+echo
+curl -fsS -m 2 http://127.0.0.1:8642/health >/dev/null 2>&1 \
+  || { echo "Hermes не запустился. Последние строки журнала:"; sudo tail -n 20 $HERMES_HOME/gateway.log; exit 1; }
+echo "Hermes работает (только на 127.0.0.1, вход по ключу)."
+
+if [ -f "$STATE/core.pid" ] && kill -0 "$(cat "$STATE/core.pid")" 2>/dev/null; then
+  echo "Ядро уже работает."
+else
+  cd "$REPO_DIR"
+  rm -f "$STATE/core.pid"
+  setsid -f /opt/strong/venv/bin/python -m core.app >> "$STATE/core.out" 2>&1 < /dev/null
+  sleep 5   # ядро само пишет core.pid после захвата блокировки
+  [ -f "$STATE/core.pid" ] && kill -0 "$(cat "$STATE/core.pid")" 2>/dev/null \
+    || { echo "Ядро не запустилось:"; tail -n 20 "$STATE/core.out"; exit 1; }
+  echo "Ядро работает: принимает сообщения бота, публикует флаг «ИДИ» каждые 45 секунд."
+fi

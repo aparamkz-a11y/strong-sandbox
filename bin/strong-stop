@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Остановка испытаний: «СТОП» для исполнителей, затем ядро и Hermes.
+# После этого остановите и удалите сам Codespace: github.com/codespaces → ⋯ → Stop, затем Delete.
+set -uo pipefail
+STATE="${STRONG_STATE:-$HOME/.strong-local}"
+
+if [ -s "$STATE/core_api_key" ]; then
+  curl -fsS -m 30 -X POST http://127.0.0.1:8650/stop \
+    -H "Authorization: Bearer $(cat "$STATE/core_api_key")" -H 'Content-Type: application/json' -d '{}' \
+    && echo && echo "Флаг «СТОП» опубликован."
+fi
+if [ -f "$STATE/core.pid" ]; then
+  kill "$(cat "$STATE/core.pid")" 2>/dev/null && echo "Ядро остановлено."
+  rm -f "$STATE/core.pid"
+fi
+sudo pkill -u hermes -f "hermes gateway" && echo "Hermes остановлен."
+echo
+echo "Осталось: github.com/codespaces → ⋯ у этого Codespace → Stop codespace, затем Delete."
+echo "Без свежего «ИДИ» облачные исполнители заблокируются сами в течение 2 минут."

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Первичная настройка STRONG в Codespace. Повторный запуск безопасен.
+# Секреты не печатаются и не сохраняются в репозиторий.
+set -euo pipefail
+REPO_DIR="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+STATE="${STRONG_STATE:-$HOME/.strong-local}"
+PY=/opt/strong/venv/bin/python
+HERMES_HOME=/home/hermes
+H_ENV=(env -i "HOME=$HERMES_HOME" "PATH=$HERMES_HOME/venv/bin:/usr/bin:/bin" LANG=C.UTF-8)
+
+check_tools() {
+  local tools
+  tools=$(sudo -u hermes -H "${H_ENV[@]}" python -I -c "
+import yaml
+from hermes_cli.tools_config import _get_platform_tools
+cfg = yaml.safe_load(open('$HERMES_HOME/.hermes/config.yaml'))
+print(','.join(sorted(_get_platform_tools(cfg, 'api_server'))))")
+  [ "$tools" = "memory,session_search,skills,strong,todo" ] || fail "неожиданный набор инструментов Hermes: $tools"
+  echo "Инструменты Hermes: $tools (терминала, файлов, браузера нет)"
+}
+say()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+fail() { printf '\n\033[31mОШИБКА: %s\033[0m\n' "$*"; exit 1; }
+
+[ "$(id -u)" != "0" ] || fail "запускайте без sudo"
+umask 077                      # всё, что создаёт этот скрипт, по умолчанию доступно только владельцу
+mkdir -p "$STATE" && chmod 700 "$STATE"
+
+say "1/6 Проверяю секреты Codespaces (значения не показываются)"
+for v in TELEGRAM_BOT_TOKEN STRONG_EXECUTOR_URL STRONG_EXECUTOR_TOKEN GITHUB_TOKEN GITHUB_REPOSITORY; do
+  [ -n "${!v:-}" ] || fail "нет секрета $v. Добавьте его на github.com/settings/codespaces и пересоздайте Codespace."
+done
+case "$STRONG_EXECUTOR_URL" in
+  https://api.anthropic.com/v1/claude_code/routines/*/fire) ;;
+  *) fail "STRONG_EXECUTOR_URL не похож на Fire URL облачной задачи" ;;
+esac
+echo "Секреты на месте."
+
+say "2/6 Ключи ядра"
+cd "$REPO_DIR"
+if [ ! -f "$STATE/flag_private.pem" ]; then
+  "$PY" -I -c "
+import os, sys
+sys.path.insert(0, '$REPO_DIR')
+from core import flag
+priv, pub = flag.generate_keypair()
+fd = os.open('$STATE/flag_private.pem', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+os.write(fd, priv); os.close(fd)
+open('$STATE/flag_public.pem', 'wb').write(pub)
+"
+  echo "Создан ключ подписи флага «СТОП/ИДИ» (закрытая часть остаётся только здесь)."
+fi
+for k in core_api_key hermes_api_key; do
+  [ -s "$STATE/$k" ] || openssl rand -hex 32 > "$STATE/$k"
+done
+if [ ! -f "$STATE/paired" ]; then
+  # Код сопряжения: 6 цифр, действует 15 минут, после 5 неверных попыток блокируется ядром.
+  "$PY" -I -c "import secrets, time; print(f'{secrets.randbelow(10**6):06d} {int(time.time()) + 900}')" \
+    > "$STATE/pair_code"
+fi
+chmod 600 "$STATE"/*_key "$STATE/flag_private.pem" 2>/dev/null || true
+
+say "3/6 Открытый ключ флага в ветке main (только через pull request, без прямой записи в main)"
+git fetch -q origin main
+if git show origin/main:.strong/flag_pubkey.pem 2>/dev/null | cmp -s - "$STATE/flag_public.pem"; then
+  echo "Ключ уже в main."
+else
+  BR="strong-setup-pubkey-$(date +%s)"
+  git switch -q -c "$BR" origin/main
+  mkdir -p .strong && cp "$STATE/flag_public.pem" .strong/flag_pubkey.pem && chmod 644 .strong/flag_pubkey.pem
+  git add .strong/flag_pubkey.pem
+  git -c user.name="strong-setup" -c user.email="strong@invalid" commit -qm "STRONG: открытый ключ флага СТОП/ИДИ"
+  git push -q origin "HEAD:refs/heads/$BR" 2>/dev/null || fail "не удалось отправить ветку $BR"
+  PR=$(gh pr create --base main --head "$BR" --title "STRONG: открытый ключ флага СТОП/ИДИ" \
+       --body "Создано strong-login. В файле только открытый ключ, секретов нет." 2>/dev/null || true)
+  git switch -q main
+  say "Ваше действие: откройте pull request и нажмите Merge:"
+  echo "    ${PR:-github.com/$GITHUB_REPOSITORY/pulls}"
+  printf "Жду, пока ключ появится в main (до 20 минут)"
+  for _ in $(seq 1 120); do
+    sleep 10; printf "."
+    git fetch -q origin main
+    git show origin/main:.strong/flag_pubkey.pem 2>/dev/null | cmp -s - "$STATE/flag_public.pem" && break
+  done
+  echo
+  git show origin/main:.strong/flag_pubkey.pem 2>/dev/null | cmp -s - "$STATE/flag_public.pem" \
+    || fail "ключ не попал в main. Влейте pull request и запустите strong-login снова."
+  git pull -q --ff-only origin main || true
+  echo "Ключ в main."
+fi
+
+say "4/6 Настройки Hermes (без терминала, файлов и браузера)"
+CORE_KEY=$(cat "$STATE/core_api_key")
+HERMES_KEY=$(cat "$STATE/hermes_api_key")
+TMP=$(mktemp -d)                 # каталог 700, файлы 600: ключи не видны другим пользователям
+sed -e "s#{{MCP_PYTHON}}#$HERMES_HOME/venv/bin/python#" \
+    -e "s#{{MCP_SCRIPT}}#/opt/strong/share/mcp_strong.py#" \
+    -e "s#{{CORE_KEY}}#$CORE_KEY#" "$REPO_DIR/hermes/config.yaml.tmpl" > "$TMP/config.yaml"
+printf "API_SERVER_ENABLED=true\nAPI_SERVER_KEY=%s\nAPI_SERVER_HOST=127.0.0.1\nAPI_SERVER_PORT=8642\n" "$HERMES_KEY" > "$TMP/.env"
+cp "$REPO_DIR/hermes/SOUL.md" "$TMP/SOUL.md"
+sudo -u hermes -H mkdir -p "$HERMES_HOME/.hermes"
+for f in config.yaml .env SOUL.md; do
+  sudo install -o hermes -g hermes -m 0600 "$TMP/$f" "$HERMES_HOME/.hermes/$f"
+done
+rm -rf "$TMP"
+check_tools
+
+say "5/6 Вход Hermes в ChatGPT (подписка Plus)"
+if sudo -u hermes -H test -s "$HERMES_HOME/.hermes/auth.json" && \
+   sudo -u hermes -H grep -q openai-codex "$HERMES_HOME/.hermes/auth.json"; then
+  echo "Вход уже выполнен."
+else
+  echo "Сейчас появится ссылка и код. Откройте ссылку, войдите в ChatGPT и введите код."
+  sudo -u hermes -H "${H_ENV[@]}" hermes auth add openai-codex
+fi
+sudo -u hermes -H "${H_ENV[@]}" python -I -c "
+from hermes_cli.auth import _update_config_for_provider, DEFAULT_CODEX_BASE_URL
+_update_config_for_provider('openai-codex', DEFAULT_CODEX_BASE_URL, default_model='gpt-6-sol')
+print('Модель по умолчанию: gpt-6-sol через подписку ChatGPT')"
+
+check_tools
+
+say "6/6 Запуск"
+strong-start
+if [ -s "$STATE/pair_code" ]; then
+  say "Последний шаг: откройте Telegram и отправьте боту сообщение:"
+  echo "    /pair $(cut -d' ' -f1 "$STATE/pair_code")"
+  echo "Код действует 15 минут, только в личном чате с ботом. Истёк — запустите strong-login ещё раз."
+fi

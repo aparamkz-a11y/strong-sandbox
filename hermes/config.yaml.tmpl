@@ -1,0 +1,31 @@
+# Настройки Hermes для песочницы STRONG (этап А). Создаётся командой strong-login.
+# Hermes работает от отдельного пользователя hermes и не видит секретов Codespaces.
+# Разговор приходит только через API от ядра; к Telegram Hermes не подключён.
+
+# Модель и провайдер (OpenAI Codex = подписка ChatGPT) записывает strong-login после входа.
+
+platform_toolsets:
+  # Разрешено только это. Терминала, файлов, браузера, выполнения кода, веб-поиска нет.
+  api_server: [memory, session_search, todo, skills, strong]
+
+agent:
+  # Второй замок: даже если список выше изменят, эти наборы отключены везде.
+  disabled_toolsets: [terminal, file, code_execution, browser, web, delegation, cronjob,
+                      vision, video, image_gen, video_gen, tts, x_search, homeassistant,
+                      spotify, discord, discord_admin, yuanbao, computer_use, context_engine]
+
+memory:
+  memory_enabled: true          # рабочая копия; основная память STRONG — в ядре
+  write_approval: false
+
+skills:
+  write_approval: true          # новые навыки только после проверки
+
+mcp_servers:
+  strong:
+    command: "{{MCP_PYTHON}}"
+    args: ["{{MCP_SCRIPT}}"]
+    env:
+      STRONG_CORE_URL: "http://127.0.0.1:8650"
+      STRONG_CORE_KEY: "{{CORE_KEY}}"
+    timeout: 120

@@ -1,0 +1,4 @@
+dbos==3.7.0
+requests==2.34.2
+cryptography==50.0.2
+pytest==9.2.0

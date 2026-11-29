@@ -1,0 +1,14 @@
+{
+  "name": "STRONG — песочница этапа А",
+  "image": "mcr.microsoft.com/devcontainers/python:1-3.13-bookworm",
+  "hostRequirements": { "cpus": 2 },
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  "secrets": {
+    "TELEGRAM_BOT_TOKEN": { "description": "Токен бота «Стронг» от @BotFather" },
+    "STRONG_EXECUTOR_URL": { "description": "Fire URL облачной задачи strong-executor" },
+    "STRONG_EXECUTOR_TOKEN": { "description": "API-токен облачной задачи strong-executor" }
+  },
+  "customizations": {
+    "codespaces": { "openFiles": ["README.md"] }
+  }
+}
