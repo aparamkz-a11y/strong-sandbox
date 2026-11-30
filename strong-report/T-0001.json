@@ -1,0 +1,4 @@
+{"task_id": "T-0001", "status": "готово",
+ "summary": "Добавлена функция multiply(a, b) в sandbox/calc.py и тест test_multiply в tests/sandbox/test_calc.py.",
+ "files": ["sandbox/calc.py", "tests/sandbox/test_calc.py"],
+ "tests": "/usr/bin/python -m pytest -q tests/sandbox: 2 passed (python из PATH не содержит pytest)"}
