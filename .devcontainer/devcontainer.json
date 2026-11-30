@@ -1,6 +1,6 @@
 {
   "name": "STRONG — песочница этапа А",
-  "image": "mcr.microsoft.com/devcontainers/python:1-3.13-bookworm",
+  "image": "mcr.microsoft.com/devcontainers/python:2-3.13-trixie",
   "hostRequirements": { "cpus": 2 },
   "postCreateCommand": "bash .devcontainer/setup.sh",
   "secrets": {

@@ -73,8 +73,8 @@ else
   PR=$(gh pr create --base main --head "$BR" --title "STRONG: открытый ключ флага СТОП/ИДИ" \
        --body "Создано strong-login. В файле только открытый ключ, секретов нет." 2>/dev/null || true)
   git switch -q main
-  say "Ваше действие: откройте pull request и нажмите Merge:"
-  echo "    ${PR:-github.com/$GITHUB_REPOSITORY/pulls}"
+  say "Ваше действие: откройте ссылку, при необходимости нажмите Create pull request, затем Merge:"
+  echo "    ${PR:-https://github.com/$GITHUB_REPOSITORY/compare/main...$BR?expand=1}"
   printf "Жду, пока ключ появится в main (до 20 минут)"
   for _ in $(seq 1 120); do
     sleep 10; printf "."

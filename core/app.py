@@ -531,8 +531,21 @@ class CoreAPI(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------- запуск
+SQLITE_MIN = (3, 42, 0)   # DBOS 3.7 на Python ≥ 3.12 пишет время через unixepoch('subsec')
+
+
+def require_sqlite(version_info: tuple = None) -> None:
+    """На SQLite < 3.42 unixepoch('subsec') молча даёт NULL: время в журнале DBOS пустое или запись падает."""
+    import sqlite3
+    v = tuple(version_info or sqlite3.sqlite_version_info)
+    if v < SQLITE_MIN:
+        raise SystemExit(f"SQLite {'.'.join(map(str, v))} < 3.42: ядро не запускается. "
+                         "Нужен образ Codespace на Debian 13 (trixie).")
+
+
 def main() -> None:
     global store, tg
+    require_sqlite()
     S.STATE.mkdir(parents=True, exist_ok=True)
     os.chmod(S.STATE, 0o700)
     os.umask(0o077)
