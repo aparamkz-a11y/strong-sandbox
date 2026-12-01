@@ -25,8 +25,26 @@ else
   cd "$REPO_DIR"
   rm -f "$STATE/core.pid"
   setsid -f /opt/strong/venv/bin/python -m core.app >> "$STATE/core.out" 2>&1 < /dev/null
-  sleep 5   # ядро само пишет core.pid после захвата блокировки
-  [ -f "$STATE/core.pid" ] && kill -0 "$(cat "$STATE/core.pid")" 2>/dev/null \
-    || { echo "Ядро не запустилось:"; tail -n 20 "$STATE/core.out"; exit 1; }
+  # Ядро пишет core.pid после захвата блокировки, а отвечать на своём порту начинает после
+  # запуска DBOS. После пробуждения Codespace Python стартует дольше 5 секунд, поэтому ждём
+  # каждого из двух событий до 30 секунд. Если процесс уже завершился — не ждём.
+  core_alive() { [ -f "$STATE/core.pid" ] && kill -0 "$(cat "$STATE/core.pid")" 2>/dev/null; }
+  core_failed() { echo; echo "Ядро не запустилось:"; tail -n 20 "$STATE/core.out"; exit 1; }
+  # Запрос без ключа: ядро отвечает отказом «нет доступа». Чужая программа на этом порту так не ответит.
+  core_ready() { curl -s -m 2 "http://127.0.0.1:${STRONG_CORE_PORT:-8650}/status" 2>/dev/null | grep -q "нет доступа"; }
+  printf "Ядро запускается"
+  for _ in $(seq 1 30); do
+    core_alive && break
+    sleep 1; printf "."
+    pgrep -u "$(id -u)" -f "python -m core.app" >/dev/null || break
+  done
+  core_alive || core_failed
+  for _ in $(seq 1 30); do
+    core_ready && break               # DBOS запущен, ядро принимает запросы
+    core_alive || core_failed
+    sleep 1; printf "."
+  done
+  echo
+  core_ready && core_alive || core_failed
   echo "Ядро работает: принимает сообщения бота, публикует флаг «ИДИ» каждые 45 секунд."
 fi

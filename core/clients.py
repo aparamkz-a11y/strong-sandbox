@@ -67,11 +67,32 @@ class HermesUnavailable(Exception):
         self.retry_at = retry_at
 
 
+SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+
+
 class Hermes:
     def __init__(self, url: str, key: str):
         self.url, self.key = url, key
 
-    def chat(self, messages: list[dict]) -> tuple[str, str]:
+    def session_model(self, session_id: str) -> str | None:
+        """Настоящая модель сеанса Hermes. В ответе /v1/chat/completions поле model — псевдоним
+        (hermes-agent); настоящая модель записана в сеансе: GET /api/sessions/{id} → session.model.
+        Любой сбой — None: ответ владельцу из-за справочного запроса не теряется."""
+        if not SESSION_ID_RE.fullmatch(session_id or ""):
+            return None
+        try:
+            r = requests.get(f"{self.url}/api/sessions/{session_id}",
+                             headers={"Authorization": f"Bearer {self.key}"}, timeout=10)
+            if r.status_code != 200:
+                return None
+            model = (r.json().get("session") or {}).get("model")
+        except (requests.RequestException, ValueError, AttributeError):
+            return None
+        return model.strip()[:100] if isinstance(model, str) and model.strip() else None
+
+    def chat(self, messages: list[dict]) -> tuple[str, str, bool]:
+        """(текст, модель, модель_настоящая). Если настоящую модель узнать не удалось —
+        возвращается псевдоним из ответа и False."""
         try:
             r = requests.post(f"{self.url}/v1/chat/completions",
                               headers={"Authorization": f"Bearer {self.key}",
@@ -88,20 +109,21 @@ class Hermes:
             if "usage_limit" in text or "rate limit" in text:
                 raise HermesUnavailable("лимит подписки ChatGPT")
             raise HermesUnavailable(f"Hermes вернул ошибку {r.status_code}")
-        data = r.json()
         # Hermes сообщает об ошибке модели внутри ответа 200: finish_reason=error, hermes.failed=true
-        meta = data.get("hermes") or {}
         try:
+            data = r.json()
+            meta = data.get("hermes") or {}
             choice = data["choices"][0]
             text = choice["message"]["content"] or ""
-        except (KeyError, IndexError, TypeError):
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             raise HermesUnavailable("непонятный ответ Hermes")
         if meta.get("failed") or choice.get("finish_reason") == "error":
             err = (str(meta.get("error", "")) + " " + text).lower()
             if any(k in err for k in ("usage_limit", "429", "rate limit", "rate_limit", "quota")):
                 raise HermesUnavailable("лимит подписки ChatGPT")
             raise HermesUnavailable("модель не ответила")
-        return text.strip(), str(data.get("model", ""))
+        real = self.session_model(r.headers.get("X-Hermes-Session-Id", "").strip())
+        return text.strip(), real or str(data.get("model", "")), bool(real)
 
 
 class GitHub:
