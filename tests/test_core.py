@@ -238,6 +238,79 @@ def test_go_stop_go_during_flag_preparation(tmp_path, monkeypatch):
     events = [r[0] for r in app.store._x("SELECT event FROM journal").fetchall()]
     assert events.count("flag_superseded") == 1
 
+
+def _flag_world(tmp_path, monkeypatch):
+    """Ядро с настоящим флагом и «GitHub» в локальном репозитории."""
+    import subprocess
+    from core import flag
+    app.store = Store(tmp_path / "db.sqlite")
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    private_pem, public_pem = flag.generate_keypair()
+    pem = tmp_path / "flag_private.pem"
+    pem.write_bytes(private_pem)
+    monkeypatch.setattr(app.S, "FLAG_REPO_DIR", tmp_path / "flagrepo")
+    monkeypatch.setattr(app.S, "GIT_REMOTE", str(origin))
+    monkeypatch.setattr(app.S, "FLAG_PRIVATE", pem)
+    monkeypatch.setattr(app.S, "REPO", "owner/sandbox")
+
+    def published():
+        text = subprocess.run(["git", "--git-dir", str(origin), "show", "strong-flag:flag.txt"],
+                              capture_output=True, text=True).stdout
+        return flag.verify(public_pem, text, "owner/sandbox")[2]
+
+    return published
+
+
+def test_task_finished_during_flag_preparation(tmp_path, monkeypatch):
+    """Задача 16 (решение GPT по PR #5): пока «ИДИ» с разрешением задачи собирается, задача переходит
+    в финальный статус. Собранный флаг устарел — он не уходит; уходит «ИДИ» уже без этой задачи."""
+    from core import flag
+    published = _flag_world(tmp_path, monkeypatch)
+    task, _ = app.store.create_task_limited("задача", 6)
+    app.store.update_task(task, gen=1, status="в работе")
+    rev = app.store.mode_rev()
+    app.store.update_task(task, status="в работе")                 # нефинальный статус ревизию не трогает
+    assert app.store.mode_rev() == rev
+    real_sign, signed = flag.sign, []
+
+    def sign(*a, **k):
+        signed.append(dict(k.get("tasks") or {}))
+        if len(signed) == 1:                                       # «ИДИ» с разрешением уже собран
+            app.store.update_task(task, status="сдана на проверку")
+        return real_sign(*a, **k)
+
+    monkeypatch.setattr(flag, "sign", sign)
+    app.publish_flag()
+    assert signed == [{task: 1}, {}], signed
+    f = published()
+    assert f.state == "GO" and f.tasks == {}
+    assert app.store.mode_rev() == rev + 1
+
+
+def test_stop_retry_survives_a_superseded_attempt(tmp_path, monkeypatch):
+    """Задача 17: первая попытка прервана сменой режима (Superseded), следующая — «СТОП» — один раз
+    не дошла до GitHub. Повтор «СТОП» положен и после прерванной попытки: раньше счётчик был общий,
+    и владелец получал «флаг не опубликован»."""
+    from core import flagkeeper
+    _flag_world(tmp_path, monkeypatch)
+    app.store.apply_mode(10, "stop")
+    calls = []
+
+    def publish(*a, **k):
+        calls.append(a[3])
+        if len(calls) == 1:
+            raise flagkeeper.Superseded("режим сменился")
+        if len(calls) == 2:
+            raise RuntimeError("git push: сбой сети")
+        return "ok"
+
+    monkeypatch.setattr(app.flagkeeper, "publish", publish)
+    app.publish_flag()
+    assert calls == ["STOP", "STOP", "STOP"], calls
+    events = [r[0] for r in app.store._x("SELECT event FROM journal").fetchall()]
+    assert events.count("flag_superseded") == 1 and events.count("flag_retry") == 1, events
+
 def test_idempotent_create_is_atomic(tmp_path):
     db = tmp_path / "db.sqlite"
     stores = [Store(db) for _ in range(4)]

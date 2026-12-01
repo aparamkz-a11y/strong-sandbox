@@ -240,9 +240,8 @@ def publish_flag() -> None:
     if is_stopped():
         flagkeeper.abort_go()
     with _flag_lock:
-        attempt = 0
+        superseded = failures = 0     # раздельно: прерванная попытка не съедает повтор «СТОП» (задача 17)
         while True:
-            attempt += 1
             rev = store.mode_rev()            # сначала ревизия, потом режим и разрешения
             state = "STOP" if is_stopped() else "GO"
             tasks = {} if state == "STOP" else store.active_permissions()
@@ -257,12 +256,15 @@ def publish_flag() -> None:
                                    push_timeout=GO_PUSH_TIMEOUT if state == "GO" else STOP_PUSH_TIMEOUT)
                 break
             except flagkeeper.Superseded:
+                superseded += 1
                 event("flag_superseded", state=state, seq=seq)
-                if attempt >= 5:   # режим мечется — пусть разберётся следующий пульс
+                if superseded >= 5:   # режим мечется — пусть разберётся следующий пульс
                     raise
-            except Exception:
-                if state != "STOP" or attempt >= STOP_TRIES:
+            except Exception as e:
+                failures += 1
+                if state != "STOP" or failures >= STOP_TRIES:
                     raise
+                event("flag_retry", state=state, seq=seq, error=str(e)[:300])
                 time.sleep(1)
         store.set("flag_published_at", int(time.time()))
 

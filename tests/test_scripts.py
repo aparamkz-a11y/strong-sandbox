@@ -35,9 +35,13 @@ def test_ci_runs_in_the_codespace_image():
 
 
 def test_executor_instruction_creates_branch_first():
-    """Этап А (9.4): исполнитель T-0002 остановился — правило 1 не говорило создать ветку."""
+    """Этап А (9.4): исполнитель T-0002 остановился — правило 1 не говорило создать ветку.
+    Текст совпадает с живой инструкцией в claude.ai (01.12): ветка уже есть — переключиться,
+    отправка с -u, отсутствие upstream — не причина останавливаться."""
     text = (ROOT / "routines/executor.md").read_text(encoding="utf-8")
     assert "git switch -c claude/strong-<номер> origin/main" in text
+    assert "git push -u origin claude/strong-<номер>" in text
+    assert "не причина останавливаться" in text
 
 
 def test_executor_instruction_matches_the_hook():
