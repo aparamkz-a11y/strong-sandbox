@@ -26,10 +26,12 @@ def test_route():
 
 
 def test_route_synonyms_and_punctuation():
-    """Этап А: «продолжай» ушло в разговор, и Стронг ответил «может только владелец»."""
-    for text in ("/go", "go", "продолжить", "Продолжай", "продолжаем", "/continue", "/go@StrongBBbot",
-                 "Продолжай.", "продолжить!"):
+    """Снять «СТОП» можно только командами из main: /go, /продолжить, «продолжить» (решение владельца
+    01.12 по замечанию GPT: «продолжай» посреди разговора не должно снимать аварийную остановку)."""
+    for text in ("/go", "продолжить", "/продолжить", "/go@StrongBBbot", "Продолжить.", "продолжить!", "ПРОДОЛЖИТЬ"):
         assert app.route(text) == ("go", ""), text
+    for text in ("go", "Продолжай", "продолжаем", "/continue", "continue", "Продолжай."):
+        assert app.route(text)[0] == "chat", text
     for text in ("стоп", "СТОП!", "Стоп.", "/stop", "stop", "/stop@StrongBBbot"):
         assert app.route(text) == ("stop", ""), text
     assert app.route("Статус.") == ("status", "")
@@ -49,10 +51,9 @@ def test_route_stop_phrases():
     for text in ("остановись на минуту", "хватит на сегодня", "отмена задачи T-0001", "остановить всё потом",
                  "не останавливайся", "пожалуйста", "остановись, пожалуйста, и расскажи статус", "хватит?"):
         assert app.route(text)[0] == "chat", text
-    # список продолжения не расширялся, и запятая к нему не относится
-    assert app.GO_WORDS == {"/go", "go", "/продолжить", "продолжить", "продолжай", "продолжаем",
-                            "/continue", "continue"}
-    for text in ("продолжай, пожалуйста", "продолжай,", "давай", "поехали", "возобнови"):
+    # список продолжения — как в main, и запятая к нему не относится
+    assert app.GO_WORDS == {"/go", "/продолжить", "продолжить"}
+    for text in ("продолжить, пожалуйста", "продолжить,", "продолжай, пожалуйста", "давай", "поехали", "возобнови"):
         assert app.route(text)[0] == "chat", text
 
 
@@ -61,30 +62,38 @@ def test_accepted_note():
     assert app.accepted_note([["T-0001", "добавь mul"]]) == "Задача T-0001 принята (поставил Стронг): добавь mul"
 
 
-def test_turn_key_is_stable_across_reruns_of_the_same_turn():
-    """Ключ идемпотентности формирует ядро: ход (update_id) и номер вызова create_task в нём."""
-    assert app.turn_key() == (None, None)                      # хода нет — задача без ключа
+def test_turn_key_requires_the_current_turn():
+    """Ответ GPT на PR #5 (п. 2): задача принимается только с номером текущего хода.
+    Поздний вызов после таймаута, вызов из прошлого хода, вызов без номера — отказ."""
+    assert app.turn_marker(501) == "[STRONG ход 501]"
+    key, turn, why = app.turn_key(501)                         # хода нет
+    assert key is None and turn is None and "нет хода" in why
     app.turn_open(501)
-    assert app.turn_key() == ("turn:501:0", 501) and app.turn_key() == ("turn:501:1", 501)
+    assert app.turn_key(501) == ("turn:501:0", 501, "") and app.turn_key("501") == ("turn:501:1", 501, "")
+    for bad in (None, "", "abc", 500, 502, [501]):
+        key, turn, why = app.turn_key(bad)
+        assert key is None and "не совпадает" in why, bad
+    assert app.turn_key(501) == ("turn:501:2", 501, "")      # отказы счётчик вызовов не сдвигают
     app.turn_close()
-    assert app.turn_key() == (None, None)
+    assert app.turn_key(501)[2]                                # ход закончился — поздний вызов отклонён
     app.turn_open(501)                                         # ядро упало, тот же ход выполняется заново
-    assert app.turn_key() == ("turn:501:0", 501)               # ключи те же → те же задачи
+    assert app.turn_key(501) == ("turn:501:0", 501, "")        # ключи считаются заново; текст сверит база
     app.turn_close()
     app.turn_open(502)
-    assert app.turn_key() == ("turn:502:0", 502)
+    assert app.turn_key(501)[2] and app.turn_key(502) == ("turn:502:0", 502, "")   # вызов прошлого хода
     app.turn_close()
 
 
 def test_create_task_is_idempotent_by_key(tmp_path):
-    """Ответ GPT на отчёт (п. 2): повтор возвращает прежний номер без новой задачи и без списания лимита."""
+    """Ответ GPT на отчёт (п. 2): повтор возвращает прежний номер без новой задачи и без списания лимита.
+    Ответ GPT на PR #5 (п. 1): ключ, занятый задачей с другим текстом, — конфликт, а не чужой номер."""
     s = Store(tmp_path / "db.sqlite")
     assert s.create_task_limited("добавь mul", 6, key="turn:501:0", turn_id=501) == ("T-0001", "")
-    # шаг Hermes выполняется заново: тот же ключ, текст модель написала другими словами
-    assert s.create_task_limited("добавь умножение", 6, key="turn:501:0", turn_id=501) == ("T-0001", "existing")
+    # шаг Hermes выполняется заново: тот же ключ, текст модель написала другими словами — конфликт
+    assert s.create_task_limited("добавь умножение", 6, key="turn:501:0", turn_id=501) == (None, "conflict")
     assert s.used("tasks") == 1 and len(s.tasks()) == 1
     assert s.task("T-0001")["text"] == "добавь mul"            # прежняя задача не переписана
-    # тот же текст в том же ходе под другим номером вызова — тоже повтор
+    # тот же текст в том же ходе под другим номером вызова — повтор
     assert s.create_task_limited("добавь mul", 6, key="turn:501:1", turn_id=501) == ("T-0001", "existing")
     # другой ход или другая задача того же хода — новые задачи
     assert s.create_task_limited("добавь div", 6, key="turn:501:1", turn_id=501) == ("T-0002", "")
@@ -98,8 +107,44 @@ def test_create_task_is_idempotent_by_key(tmp_path):
     assert s.create_task_limited("ещё одна", 6, key="upd:504") == (None, "limit")
     s.stop_all()
     assert s.create_task_limited("добавь mul", 6, key="turn:501:0", turn_id=501) == ("T-0001", "existing")
+    assert s.create_task_limited("другое", 6, key="turn:501:0", turn_id=501) == (None, "conflict")
     assert s.create_task_limited("новая", 6, key="upd:505") == (None, "stopped")
     assert s.used("tasks") == 6
+
+
+def test_replay_in_another_order_never_returns_a_foreign_task(tmp_path):
+    """Ответ GPT на PR #5 (п. 1): до сбоя Стронг поставил А и Б; при повторе хода — в другом порядке."""
+    s = Store(tmp_path / "db.sqlite")
+    assert s.create_task_limited("задача А", 6, key="turn:7:0", turn_id=7) == ("T-0001", "")
+    assert s.create_task_limited("задача Б", 6, key="turn:7:1", turn_id=7) == ("T-0002", "")
+    # повтор: сначала Б (ключ turn:7:0 занят задачей А), затем А (ключ turn:7:1 занят Б) — по тексту свои
+    assert s.create_task_limited("задача Б", 6, key="turn:7:0", turn_id=7) == ("T-0002", "existing")
+    assert s.create_task_limited("задача А", 6, key="turn:7:1", turn_id=7) == ("T-0001", "existing")
+    # повтор с новой формулировкой на занятый ключ — ни новой задачи, ни чужого номера
+    assert s.create_task_limited("задача Б, но иначе", 6, key="turn:7:0", turn_id=7) == (None, "conflict")
+    assert s.create_task_limited("задача Б, но иначе", 6, key="turn:7:1", turn_id=7) == (None, "conflict")
+    # действительно новый, третий вызов хода — новая задача
+    assert s.create_task_limited("задача В", 6, key="turn:7:2", turn_id=7) == ("T-0003", "")
+    assert s.used("tasks") == 3 and [t for t, _ in s.turn_tasks(7)] == ["T-0001", "T-0002", "T-0003"]
+
+
+def test_apply_mode_keeps_the_order_of_commands(tmp_path):
+    """Ответ GPT на PR #5 (п. 3): режим меняется в базе в порядке команд, без сети; повтор того же
+    сообщения ничего не меняет; команда старее последней режим не трогает."""
+    s = Store(tmp_path / "db.sqlite")
+    t1, _ = s.create_task_limited("a", 6)
+    assert s.apply_mode(10, "go") == {"kind": "go", "stopped": [], "applied": 1}
+    assert s.apply_mode(11, "stop") == {"kind": "stop", "stopped": [t1], "applied": 1}
+    assert s.get("stopped") == "1" and s.task(t1)["status"] == "остановлена"
+    assert s.apply_mode(11, "stop") == {"kind": "stop", "stopped": [t1], "applied": 1}   # повтор
+    assert s.apply_mode(10, "go")["applied"] == 1 and s.get("stopped") == "1"            # повтор старого «ИДИ»
+    assert s.apply_mode(9, "go") == {"kind": "go", "stopped": [], "applied": 0}          # устаревшая команда
+    assert s.get("stopped") == "1"
+    assert s.apply_mode(12, "go")["applied"] == 1 and s.get("stopped") == "0"
+    assert s.mode_result(12)["kind"] == "go" and s.mode_result(99) is None
+    import pytest
+    with pytest.raises(ValueError):
+        s.apply_mode(13, "status")
 
 
 def test_idempotent_create_is_atomic(tmp_path):

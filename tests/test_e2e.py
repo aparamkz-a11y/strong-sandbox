@@ -19,11 +19,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import re
 import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from core import flag  # noqa: E402
+from core.store import today  # noqa: E402
 
 OWNER, STRANGER, GROUP = 111, 999, -5005
 REPO = "owner/sandbox"
@@ -42,6 +44,8 @@ class World:
         self.hermes_task_replies: list[dict] = []          # что ядро ответило инструменту
         self.kill_on_chat: int | None = None               # ядро падает посреди хода Стронга
         self.hermes_task_after_crash: str | None = None    # при повторе хода модель пишет задание иначе
+        self.tg_hang: dict[str, float] = {}                # начало текста ответа → задержка отправки, с
+        self.git_hang = 0.0                                # «GitHub» по HTTP отвечает с такой задержкой
         self.core_url = ""
         self.fire_fail_next = 0
         self.kill_on_fire: int | None = None
@@ -112,6 +116,9 @@ class Handler(BaseHTTPRequestHandler):
             if text is None:
                 return self._json(404, {})
             return self._json(200, {"content": base64.b64encode(text.encode()).decode()})
+        if "/hang.git/" in u.path:                  # зависший GitHub для публикации флага
+            time.sleep(W.git_hang)
+            return self._json(404, {})
         if u.path.endswith("/pulls"):
             head = parse_qs(u.query).get("head", [""])[0].split(":", 1)[-1]
             return self._json(200, [{"html_url": W.prs[head]}] if head in W.prs else [])
@@ -126,16 +133,23 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         data = self._body()
         if u.path.endswith("/sendMessage"):
+            for prefix, delay in W.tg_hang.items():   # зависший Telegram на одном из ответов
+                if data["text"].startswith(prefix):
+                    time.sleep(delay)
             with W.lock:
                 W.sent.append(data["text"])
             return self._json(200, {"ok": True})
         if u.path.endswith("/chat/completions"):
+            last = data["messages"][-1]["content"]
+            m = re.search(r"\n\n\[STRONG ход (\d+)\]$", last)
+            assert m, f"в сообщении владельца нет метки хода: {last!r}"
+            last = last[:m.start()]
             if W.hermes_task:
-                # Как настоящий Hermes: во время хода зовёт инструмент create_task (MCP → ядро /task).
-                r = requests.post(f"{W.core_url}/task", json={"text": W.hermes_task}, timeout=20,
-                                  headers={"Authorization": "Bearer " + "c" * 64})
-                assert r.status_code == 200, r.text
-                W.hermes_task_replies.append(r.json())
+                # Как настоящий Hermes: во время хода зовёт инструмент create_task (MCP → ядро /task)
+                # и передаёт номер хода из метки.
+                r = requests.post(f"{W.core_url}/task", json={"text": W.hermes_task, "turn": int(m.group(1))},
+                                  timeout=20, headers={"Authorization": "Bearer " + "c" * 64})
+                W.hermes_task_replies.append(dict(r.json(), status=r.status_code))
                 if W.kill_on_chat:
                     # Задача уже в базе ядра, а ядро падает, не дождавшись ответа Hermes.
                     os.kill(W.kill_on_chat, signal.SIGKILL)
@@ -144,7 +158,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if W.hermes_mode == "limit":
                 return self._json(429, {"error": {"type": "usage_limit_reached"}})
-            last = data["messages"][-1]["content"]
             # Как настоящий Hermes: в теле — псевдоним, настоящая модель — в сеансе.
             return self._json(200, {"model": "hermes-agent",
                                     "choices": [{"message": {"content": f"Ответ Стронга на: {last}"},
@@ -231,7 +244,7 @@ def env(tmp_path):
             db.close()
 
     yield {"start": start, "origin": origin, "state": state, "flag_ok": flag_ok, "pair": pair, "env": e,
-           "rows": rows}
+           "rows": rows, "base": base}
     for p in procs:
         if p.poll() is None:
             p.kill()
@@ -448,8 +461,9 @@ def test_task_from_strong_is_confirmed_once(env):
     assert sum("принята" in m for m in W.sent) == 2, W.sent
 
 
-def test_synonym_of_go_lifts_stop(env):
-    """Этап А (9.5): «продолжай» не было командой и уходило в разговор."""
+def test_only_exact_go_commands_lift_stop(env):
+    """Этап А (9.5) и решение владельца 01.12: «СТОП» снимают только /go, /продолжить, «продолжить».
+    «Продолжай» уходит в разговор, Стронг подсказывает /go, а режим остаётся «СТОП»."""
     env["start"]()
     env["pair"]()
     W.say(OWNER, "Стоп!")
@@ -458,9 +472,12 @@ def test_synonym_of_go_lifts_stop(env):
     W.say(OWNER, "задача: что-нибудь")
     assert "/go" in W.wait_sent("Сейчас действует «СТОП»")
     W.say(OWNER, "Продолжай.")
+    W.wait_sent("Ответ Стронга на: Продолжай.")
+    assert env["rows"]("SELECT value FROM kv WHERE key='stopped'") == [("1",)]
+    assert env["flag_ok"]()[1] == "СТОП владельца"
+    W.say(OWNER, "Продолжить!")
     W.wait_sent("Остановленные задачи не возобновляются")
     wait_flag(env)
-    assert not any("Ответ Стронга" in m for m in W.sent)             # до Hermes команда не дошла
 
 
 def test_stop_cancel_leaves_no_traceback(env):
@@ -490,18 +507,20 @@ def test_crash_during_strong_turn_does_not_duplicate_task(env):
     W.kill_on_chat = core.pid
     W.say(OWNER, "сделай возведение в степень")
     core.wait(timeout=20)
-    assert W.hermes_task_replies == [{"task_id": "T-0001", "existing": False}]
+    assert W.hermes_task_replies == [{"task_id": "T-0001", "existing": False, "status": 200}]
     assert not any("принята" in m for m in W.sent)                # владелец ещё ничего не знает о задаче
     env["start"]()                                                # перезапуск: ход выполняется заново
     msg = W.wait_sent("Задача T-0001 принята (поставил Стронг): добавь функцию power", timeout=30)
     assert msg.startswith("Ответ Стронга на: сделай возведение в степень\n\n")
-    assert W.hermes_task_replies[1] == {"task_id": "T-0001", "existing": True}
+    # повтор с другой формулировкой на тот же ключ — конфликт: ни новой задачи, ни чужого номера
+    second = W.hermes_task_replies[1]
+    assert second["status"] == 409 and "task_id" not in second and "отличается" in second["error"]
     time.sleep(8)                                                 # дольше ожидания заявки в тесте
     assert env["rows"]("SELECT id, text, idem_key, turn_id FROM tasks") == [
         ("T-0001", "добавь функцию power", "turn:101:0", 101)]
     assert env["rows"]("SELECT value FROM counters WHERE name='tasks'") == [(1,)]   # лимит списан один раз
     assert journal(env, "task_created") == [{"task_id": "T-0001"}]
-    assert journal(env, "task_replayed") == [{"task_id": "T-0001", "key": "turn:101:0"}]
+    assert journal(env, "task_conflict") == [{"key": "turn:101:0"}]
     assert sum("принята" in m for m in W.sent) == 1, W.sent
     assert not any("T-0002" in m for m in W.sent), W.sent
     assert all(f.startswith("STRONG_TASK_ID=T-0001\n") for f in W.fires) and 1 <= len(W.fires) <= 2, W.fires
@@ -518,35 +537,114 @@ def batch(*texts):
 
 
 def test_stop_and_go_in_one_batch_keep_their_order(env):
-    """Ответ GPT на отчёт (п. 4): «стоп» и «продолжить» выполняются строго по очереди.
+    """Ответ GPT на отчёт (п. 4): «стоп» и «продолжить» меняют режим строго по очереди прихода.
     Раньше каждое сообщение обрабатывалось своим потоком: пришедшие вместе «продолжить» и «стоп»
-    могли выполниться в обратном порядке, и режим оставался «работа» после команды «стоп»."""
+    могли выполниться в обратном порядке, и режим оставался «работа» после команды «стоп».
+    Ответы владельцу могут прийти в любом порядке, но каждый описывает фактический режим."""
     env["start"]()
     env["pair"]()
+
+    def stop_state():
+        return env["rows"]("SELECT value FROM kv WHERE key='stopped'")
+
     for n in range(1, 5):
         batch("продолжить", "стоп")
         end = time.time() + 20
-        while time.time() < end and (sum("СТОП. Новые запуски запрещены" in m for m in W.sent) < n
-                                     or sum(m.startswith("Продолжаю.") for m in W.sent) < 2 * n - 1):
+        while time.time() < end and len(W.sent) < 1 + 4 * n - 2:
             time.sleep(0.1)
         time.sleep(0.5)
-        assert env["rows"]("SELECT value FROM kv WHERE key='stopped'") == [("1",)], f"круг {n}"
-        assert env["flag_ok"]()[1] == "СТОП владельца", f"круг {n}"
+        assert stop_state() == [("1",)], f"круг {n}"
+        assert wait_flag_state(env, "СТОП владельца"), (f"круг {n}", env["flag_ok"](), W.sent[-2:],
+                                                         journal(env, "flag_error"))
         batch("Хватит!", "/go")
         end = time.time() + 20
-        while time.time() < end and (sum("СТОП. Новые запуски запрещены" in m for m in W.sent) < 2 * n
-                                     or sum(m.startswith("Продолжаю.") for m in W.sent) < 2 * n):
+        while time.time() < end and len(W.sent) < 1 + 4 * n:
             time.sleep(0.1)
         time.sleep(0.5)
-        assert env["rows"]("SELECT value FROM kv WHERE key='stopped'") == [("0",)], f"круг {n}"
-        assert env["flag_ok"]()[0], f"круг {n}"
-    # ответы владельцу шли в порядке команд
-    replies = ["go" if m.startswith("Продолжаю.") else "stop" for m in W.sent
-               if m.startswith("Продолжаю.") or m.startswith("СТОП.")]
-    assert replies == ["go", "stop", "stop", "go"] * 4, replies
-    assert [e_ for e_ in journal(env, "stop")] == [{"cancelled": 0, "flag": True}] * 8
+        assert stop_state() == [("0",)], f"круг {n}"
+        wait_flag(env)
+    replies = W.sent[1:]
+    assert len(replies) == 16
+    # ни один ответ не утверждает ложного: «Продолжаю» не пришло при действующем «СТОП» и наоборот
+    for m in replies:
+        assert m.startswith(("Продолжаю.", "СТОП.", "СТОП выполнен", "«Продолжить» выполнено")), m
+    assert len(journal(env, "stop")) == 8 and len(journal(env, "go")) == 8
+    assert env["rows"]("SELECT count(*), sum(applied) FROM mode_log") == [(16, 16)]
 
 
+def wait_flag_state(env, reason, timeout=50):
+    """Флаг по фактическому режиму — сразу после команды, а если публикация не удалась — не позже
+    очередного пульса flag_loop (45 с)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        if env["flag_ok"]()[1] == reason:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_stop_is_not_held_by_hanging_github_and_telegram(env):
+    """Ответ GPT на PR #5 (п. 3): поток приёма раньше сам публиковал флаг (git до 60 с) и отвечал
+    (Telegram до 30 с), и следующий «СТОП» ждал. Теперь режим пишется в базу сразу, а сеть идёт
+    отдельно. Испытание: GitHub отвечает через 8 с, ответ на «продолжить» уходит 8 с."""
+    W.git_hang = 8
+    env["start"](STRONG_GIT_REMOTE=f"{env['base']}/hang.git")
+    env["pair"]()
+    W.tg_hang = {"Продолжаю.": 8, "«Продолжить» выполнено": 8}
+    batch("продолжить", "стоп")
+    started = time.time()
+    while time.time() - started < 4 and env["rows"]("SELECT value FROM kv WHERE key='stopped'") != [("1",)]:
+        time.sleep(0.1)
+    assert env["rows"]("SELECT value FROM kv WHERE key='stopped'") == [("1",)], "«СТОП» ждал сеть"
+    assert time.time() - started < 4
+    assert env["rows"]("SELECT update_id, kind, applied FROM mode_log ORDER BY update_id") == [
+        (101, "go", 1), (102, "stop", 1)]
+    W.say(OWNER, "задача: что-нибудь")                    # новые задачи запрещены сразу, не через минуту
+    W.wait_sent("Сейчас действует «СТОП»", timeout=10)
+    # ответы приходят, когда сеть отпускает, и говорят правду о режиме и флаге
+    assert "Флаг пока не опубликован" in W.wait_sent("СТОП. Новые запуски запрещены", timeout=60)
+    W.wait_sent("«Продолжить» выполнено, но следом пришла остановка", timeout=60)
+    assert not any(m.startswith("Продолжаю.") for m in W.sent)
+    assert len(W.fires) == 0
+
+
+def test_late_or_foreign_create_task_is_refused(env):
+    """Ответ GPT на PR #5 (п. 2): вызов create_task вне хода, из прошлого хода или без номера хода
+    отклоняется — ни задачи, ни подтверждения."""
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "привет")                                # ход 101
+    W.wait_sent("Ответ Стронга на: привет")
+    auth = {"Authorization": "Bearer " + "c" * 64}
+    for body in ({"text": "поздний вызов", "turn": 101}, {"text": "без номера"}, {"text": "мусор", "turn": "abc"}):
+        r = requests.post(f"{W.core_url}/task", json=body, headers=auth, timeout=10)
+        assert r.status_code == 409, (body, r.text)
+        assert "task_id" not in r.json()
+    assert env["rows"]("SELECT count(*) FROM tasks") == [(0,)]
+    assert len(journal(env, "task_refused")) == 3
+    time.sleep(1)
+    assert not any("принята" in m for m in W.sent) and len(W.fires) == 0
+
+
+def test_confirmation_survives_restart_when_model_limit_is_reached(env):
+    """Ответ GPT на PR #5 (п. 5): ядро упало после create_task; пока оно лежало, суточный лимит
+    обращений к модели исчерпан. Раньше подтверждение о задаче терялось: ход заканчивался на лимите
+    с пустым списком принятых задач."""
+    core = env["start"]()
+    env["pair"]()
+    W.hermes_task = "добавь функцию power"
+    W.kill_on_chat = core.pid
+    W.say(OWNER, "сделай возведение в степень")
+    core.wait(timeout=20)
+    db = sqlite3.connect(env["state"] / "core.sqlite", timeout=10)
+    db.execute("INSERT INTO counters(day,name,value) VALUES(?,?,200) "
+               "ON CONFLICT(day,name) DO UPDATE SET value=200", (today(), "model_calls"))
+    db.commit()
+    db.close()
+    env["start"]()
+    msg = W.wait_sent("Задача T-0001 принята (поставил Стронг): добавь функцию power", timeout=30)
+    assert "суточный лимит обращений к модели" in msg
+    assert len(W.hermes_task_replies) == 1                # к модели повторно не обращались
 def test_stop_phrase_and_reply_without_github(env):
     """«Остановись, пожалуйста» — команда «стоп». И «стоп» отвечает владельцу, даже когда флаг
     опубликовать нельзя (нет связи с GitHub): режим записан в базе, новые запуски запрещены."""

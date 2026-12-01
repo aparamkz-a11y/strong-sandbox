@@ -81,7 +81,7 @@ def event(name: str, **data) -> None:
 # ---------------------------------------------------------------- разбор команд
 STOP_WORDS = {"/stop", "/стоп", "стоп", "stop", "остановись", "хватит", "отмена", "остановить все",
               "остановись пожалуйста"}
-GO_WORDS = {"/go", "go", "/продолжить", "продолжить", "продолжай", "продолжаем", "/continue", "continue"}
+GO_WORDS = {"/go", "/продолжить", "продолжить"}   # как в main: «продолжай» в разговоре СТОП не снимает
 STATUS_WORDS = {"/status", "/статус", "статус", "status"}
 STOP_HINT = "Сейчас действует «СТОП». Отправьте /go (или «продолжить»), чтобы снова ставить задачи."
 FLAG_LATER = f" Флаг пока не опубликован: нет связи с GitHub. Повторяю каждые {flag.HEARTBEAT} с."
@@ -101,10 +101,10 @@ def command_word(text: str, commas: bool = True) -> str:
 
 
 def route(text: str) -> tuple[str, str]:
-    """Команды — только сообщения, целиком совпавшие со списками. «Стоп!», «продолжай.» и
-    «Остановись, пожалуйста» — команды; «остановись на минуту» или «хватит на сегодня» — нет:
-    такое сообщение уходит в разговор. Ошибка в сторону «СТОП» безопасна, в сторону «ИДИ» — нет,
-    поэтому список остановки шире списка продолжения."""
+    """Команды — только сообщения, целиком совпавшие со списками. «Стоп!», «Продолжить.» и
+    «Остановись, пожалуйста» — команды; «остановись на минуту», «хватит на сегодня», «продолжай» —
+    нет: такое сообщение уходит в разговор. Ошибка в сторону «СТОП» безопасна, в сторону «ИДИ» —
+    нет, поэтому список остановки шире списка продолжения."""
     t = (text or "").strip()
     low = t.lower()
     word = command_word(t)
@@ -169,6 +169,12 @@ _turn_guard = threading.Lock()
 _turn: list | None = None          # [update_id хода, сколько раз Стронг вызвал create_task]; None — хода нет
 
 
+def turn_marker(update_id: int) -> str:
+    """Метка хода в сообщении владельца для Hermes. Стронг передаёт номер из неё в create_task:
+    так ядро отличает вызов текущего хода от позднего вызова из прошлого."""
+    return f"[STRONG ход {int(update_id)}]"
+
+
 def turn_open(update_id: int) -> None:
     """В памяти процесса — только отметка «сейчас идёт ход такой-то». Сама связь «задача ↔ ход»
     пишется в базу (tasks.turn_id), и подтверждение владельцу собирается из базы."""
@@ -183,17 +189,29 @@ def turn_close() -> None:
         _turn = None
 
 
-def turn_key() -> tuple[str | None, int | None]:
-    """Ключ идемпотентности для задачи, которую Стронг ставит прямо сейчас: (ключ, ход).
+def turn_key(turn) -> tuple[str | None, int | None, str]:
+    """Ключ идемпотентности для задачи, которую Стронг ставит прямо сейчас: (ключ, ход, "")
+    или (None, None, причина отказа).
+
+    Задача принимается только внутри хода и только с номером этого хода (turn — из метки
+    [STRONG ход N]). Вызов без номера, с чужим номером или когда хода нет — отказ: это поздний
+    вызов после таймаута, вызов из прошлого хода или вызов без контекста.
     Ключ формирует ядро: «turn:<update_id>:<номер вызова в этом ходе>». Если ядро упало и ход
-    выполняется заново, вызовы снова считаются с нуля и получают прежние ключи — второй задачи
-    не будет. (None, None) — хода нет: задача без ключа, ядро сообщит о ней сразу."""
+    выполняется заново, вызовы снова считаются с нуля и получают прежние ключи; совпадение
+    текста проверяет база (create_task_limited)."""
+    try:
+        turn = int(turn)
+    except (TypeError, ValueError):
+        turn = None
     with _turn_guard:
         if _turn is None:
-            return None, None
+            return None, None, "сейчас нет хода Стронга: задача вне разговора с владельцем не принимается"
+        if turn != _turn[0]:
+            return None, None, ("номер хода не совпадает с текущим: передай turn из метки [STRONG ход N] "
+                                "в последнем сообщении владельца")
         n = _turn[1]
         _turn[1] += 1
-        return f"turn:{_turn[0]}:{n}", _turn[0]
+        return f"turn:{_turn[0]}:{n}", _turn[0], ""
 
 
 def accepted_note(tasks: list | None) -> str:
@@ -241,11 +259,13 @@ def notify(text: str) -> None:
 def step_hermes(update_id: int, user_text: str) -> dict:
     if not store.take("model_calls", S.MAX_MODEL_CALLS_PER_DAY):
         event("model_limit")
+        # Ход мог начаться до падения ядра, и задачи этого хода уже в базе: подтверждение не теряем.
         return {"ok": False, "reason": f"суточный лимит обращений к модели ({S.MAX_MODEL_CALLS_PER_DAY})",
-                "retry_at": None, "accepted": []}
+                "retry_at": None, "accepted": store.turn_tasks(update_id)}
     hermes = clients.Hermes(S.HERMES_URL, S.read_secret_file(S.HERMES_KEY_FILE))
     with _turn_lock:
-        messages = store.last_history(S.HISTORY_TURNS) + [{"role": "user", "content": user_text}]
+        messages = store.last_history(S.HISTORY_TURNS) + [
+            {"role": "user", "content": f"{user_text}\n\n{turn_marker(update_id)}"}]
         failure = None
         turn_open(update_id)
         try:
@@ -274,6 +294,12 @@ def step_new_task(text: str, key: str | None = None, turn_id: int | None = None)
     task_id, why = store.create_task_limited(text, S.MAX_TASKS_PER_DAY, key=key, turn_id=turn_id)
     if why == "stopped":
         return {"ok": False, "why": "stopped", "reason": STOP_HINT}
+    if why == "conflict":
+        event("task_conflict", key=key)
+        return {"ok": False, "why": "conflict",
+                "reason": ("повтор хода после сбоя ядра, а задание отличается от уже принятого в этом ходе. "
+                           "Новая задача не создана. Принятые задачи ядро само перечислит владельцу; "
+                           "если нужна ещё одна — пусть владелец попросит отдельным сообщением")}
     if not task_id:
         return {"ok": False, "why": "limit",
                 "reason": f"лимит этапа А: не больше {S.MAX_TASKS_PER_DAY} задач в сутки"}
@@ -440,23 +466,9 @@ def handle_update(update_id: int) -> str:
         step_event("ignored_not_owner_chat", user_id=user_id, chat_type=chat_type)
         return "ignored"
 
-    if kind == "stop":
-        res = step_stop()
-        if res["flag"]:
-            step_send(chat_id, f"СТОП. Новые запуски запрещены, флаг «СТОП» опубликован. "
-                               f"Остановлено задач: {res['stopped']}. Хук заблокирует исполнителей: "
-                               "перед командами терминала и действиями вне песочницы — сразу, "
-                               "перед чтением и правкой файлов — в течение 5 секунд.")
-        else:
-            step_send(chat_id, f"СТОП. Новые запуски запрещены. Остановлено задач: {res['stopped']}." + FLAG_LATER
-                               + f" Исполнители остановятся сами: разрешение живёт не дольше {flag.GO_TTL} с.")
-        return "stop"
-    if kind == "go":
-        res = step_go()
-        step_send(chat_id, "Продолжаю. " + ("Флаг «ИДИ» опубликован." if res["flag"] else FLAG_LATER.strip())
-                           + " Остановленные задачи не возобновляются — их сеансы флаг больше не пустит. "
-                             "Нужное поставьте заново.")
-        return "go"
+    if kind in ("stop", "go"):
+        step_send(chat_id, mode_reply(kind, step_mode(update_id, kind)))
+        return kind
     if kind == "status":
         step_send(chat_id, step_status_text())
         return "status"
@@ -523,9 +535,6 @@ def step_pair(user_id: int, chat_id: int, code: str) -> str:
     return outcome
 
 
-_mode_lock = threading.Lock()   # «стоп» и «продолжить» выполняются по одному, от начала до конца
-
-
 def publish_mode_flag() -> bool:
     """Флаг сразу после смены режима. Нет связи с GitHub — не падаем: режим уже записан в базе,
     владелец получит ответ, а флаг опубликует flag_loop (он читает режим из базы)."""
@@ -538,27 +547,59 @@ def publish_mode_flag() -> bool:
         return False
 
 
+def cancel_task_flows(task_ids: list) -> None:
+    """Задачи уже помечены в базе как остановленные; отмена процессов — уборка, а не защита:
+    процесс задачи и сам перестанет запускать и ждать, увидев «СТОП» в базе."""
+    for task_id in task_ids:
+        try:
+            DBOS.cancel_workflow(f"task-{task_id}")
+        except Exception as e:
+            log.warning("отмена task-%s: %s", task_id, e)
+
+
+@DBOS.step()
+def step_mode(update_id: int, kind: str) -> dict:
+    """Сетевая часть команды владельца «стоп»/«продолжить». Сам режим уже записан в базе потоком
+    приёма (apply_mode). Флаг публикуется по режиму, который в базе СЕЙЧАС: если следом пришла
+    другая команда, устаревшее «ИДИ» не будет опубликовано поверх более свежего «СТОП»."""
+    res = store.apply_mode(update_id, kind)   # обычно уже применено; повтор ничего не меняет
+    cancel_task_flows(res["stopped"])
+    published = publish_mode_flag()
+    if kind == "stop":
+        event("stop", cancelled=len(res["stopped"]), flag=published)
+    else:
+        event("go", flag=published)
+    return {"stopped": len(res["stopped"]), "flag": published, "applied": res["applied"],
+            "stopped_now": is_stopped()}
+
+
+def mode_reply(kind: str, res: dict) -> str:
+    """Ответ владельцу пишется по фактическому режиму на момент ответа: ответы на две быстрые
+    команды могут прийти в любом порядке, но каждый говорит правду."""
+    if kind == "stop" and not res["stopped_now"]:
+        return (f"СТОП выполнен: остановлено задач {res['stopped']}. Следом пришла команда «продолжить» — "
+                "сейчас режим: работа. Остановленные задачи не возобновляются.")
+    if kind == "go" and res["stopped_now"]:
+        return "«Продолжить» выполнено, но следом пришла остановка — сейчас действует «СТОП»."
+    if kind == "stop":
+        if res["flag"]:
+            return (f"СТОП. Новые запуски запрещены, флаг «СТОП» опубликован. Остановлено задач: {res['stopped']}. "
+                    "Хук заблокирует исполнителей: перед командами терминала и действиями вне песочницы — сразу, "
+                    "перед чтением и правкой файлов — в течение 5 секунд.")
+        return (f"СТОП. Новые запуски запрещены. Остановлено задач: {res['stopped']}." + FLAG_LATER
+                + f" Исполнители остановятся сами: разрешение живёт не дольше {flag.GO_TTL} с.")
+    return ("Продолжаю. " + ("Флаг «ИДИ» опубликован." if res["flag"] else FLAG_LATER.strip())
+            + " Остановленные задачи не возобновляются — их сеансы флаг больше не пустит. Нужное поставьте заново.")
+
+
 @DBOS.step()
 def step_stop() -> dict:
-    with _mode_lock:
-        stopped = store.stop_all()   # режим «СТОП» и остановка задач — одной транзакцией
-        for task_id in stopped:
-            try:
-                DBOS.cancel_workflow(f"task-{task_id}")
-            except Exception as e:
-                log.warning("отмена task-%s: %s", task_id, e)
-        published = publish_mode_flag()   # «СТОП» без разрешений; задачи сняты — «Продолжить» их не оживит
-        event("stop", cancelled=len(stopped), flag=published)
-        return {"stopped": len(stopped), "flag": published}
-
-
-@DBOS.step()
-def step_go() -> dict:
-    with _mode_lock:
-        store.set("stopped", "0")
-        published = publish_mode_flag()
-        event("go", flag=published)
-        return {"flag": published}
+    """«СТОП» по команде Стронга (инструмент stop_all)."""
+    stopped = store.stop_all()   # режим «СТОП» и остановка задач — одной транзакцией
+    cancel_task_flows(stopped)
+    published = publish_mode_flag()   # «СТОП» без разрешений; задачи сняты — «Продолжить» их не оживит
+    event("stop", cancelled=len(stopped), flag=published)
+    return {"stopped": len(stopped), "flag": published}
 
 
 @DBOS.step()
@@ -577,21 +618,23 @@ def start_task(task_id: str) -> None:
 
 
 # ---------------------------------------------------------------- приём Telegram
-def dispatch_update(uid: int, text: str) -> None:
-    """Повторный старт с тем же номером процесса ничего не повторит (DBOS вернёт прежний итог).
+def from_owner(user_id, chat_id, chat_type: str) -> bool:
+    owner, chat = store.get("owner_user_id"), store.get("owner_chat_id")
+    return bool(owner) and str(user_id) == owner and str(chat_id) == chat and chat_type == "private"
 
-    «Стоп» и «продолжить» выполняются прямо в потоке приёма: следующее сообщение не начнёт
-    обрабатываться, пока команда не выполнена до конца. Поэтому «стоп» → «продолжить» и
-    «продолжить» → «стоп» дают режим по последней команде, как бы быстро они ни пришли.
-    Остальные сообщения обрабатываются параллельно: долгий ответ Hermes не задерживает «стоп»."""
-    with SetWorkflowID(f"upd-{uid}"):
-        if route(text)[0] not in ("stop", "go"):
-            DBOS.start_workflow(handle_update, uid)
-            return
+
+def dispatch_update(uid: int, text: str, user_id, chat_id, chat_type: str) -> None:
+    """«Стоп» и «продолжить» владельца меняют режим в базе прямо здесь, в потоке приёма, в порядке
+    прихода сообщений и без сети (миллисекунды). Поэтому порядок команд сохраняется, а зависший
+    GitHub или Telegram не задерживает следующую команду. Флаг и ответ — в процессе сообщения,
+    как у всех сообщений. Повторный старт с тем же номером процесса ничего не повторит."""
+    if route(text)[0] in ("stop", "go") and from_owner(user_id, chat_id, chat_type):
         try:
-            handle_update(uid)
-        except Exception as e:   # итог процесса записан в DBOS; приём не останавливаем
-            log.error("команда режима upd-%s: %s", uid, type(e).__name__)
+            store.apply_mode(uid, route(text)[0])
+        except Exception as e:   # не применилось здесь — применит процесс сообщения (step_mode)
+            log.error("режим upd-%s: %s", uid, type(e).__name__)
+    with SetWorkflowID(f"upd-{uid}"):
+        DBOS.start_workflow(handle_update, uid)
 
 
 def poll_loop(stop_event: threading.Event) -> None:
@@ -603,9 +646,9 @@ def poll_loop(stop_event: threading.Event) -> None:
                 msg = u.get("message") or {}
                 chat = msg.get("chat") or {}
                 text = msg.get("text") or ""
-                store.save_update(uid, chat.get("id", 0), chat.get("type", ""),
-                                  (msg.get("from") or {}).get("id", 0), text)
-                dispatch_update(uid, text)
+                user_id, chat_id, chat_type = (msg.get("from") or {}).get("id", 0), chat.get("id", 0), chat.get("type", "")
+                store.save_update(uid, chat_id, chat_type, user_id, text)
+                dispatch_update(uid, text, user_id, chat_id, chat_type)
                 store.set("tg_offset", uid + 1)                   # подтверждаем только после записи
         except clients.TelegramError as e:
             if e.status == 409:
@@ -656,15 +699,17 @@ class CoreAPI(BaseHTTPRequestHandler):
             text = str(data.get("text", "")).strip()
             if not text:
                 return self._reply(400, {"error": "пустое задание"})
-            key, turn_id = turn_key()
+            key, turn_id, refused = turn_key(data.get("turn"))
+            if refused:   # поздний вызов, вызов прошлого хода или без номера хода
+                event("task_refused", turn=str(data.get("turn"))[:20])
+                return self._reply(409, {"error": refused})
             created = step_new_task(text, key, turn_id)
             if not created["ok"]:
                 if created["why"] == "stopped":
                     return self._reply(409, {"error": "действует СТОП; снимает его только владелец командой /go"})
-                return self._reply(429, {"error": created["reason"]})
+                return self._reply(429 if created["why"] == "limit" else 409, {"error": created["reason"]})
             start_task(created["task_id"])   # номер процесса = номер задачи: второй раз не запустится
-            if turn_id is None and not created["existing"]:   # вне хода Стронга — сообщить сразу
-                notify(accepted_note([[created["task_id"], text[:200]]]))
+            # Подтверждение владельцу ядро соберёт из базы в конце хода (задачи с этим turn_id).
             return self._reply(200, {"task_id": created["task_id"], "existing": created["existing"]})
         if self.path == "/stop":
             res = step_stop()

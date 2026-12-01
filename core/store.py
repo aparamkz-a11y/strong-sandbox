@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS counters (
     day TEXT NOT NULL, name TEXT NOT NULL, value INTEGER NOT NULL, PRIMARY KEY (day, name));
 CREATE TABLE IF NOT EXISTS journal (
     id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, event TEXT NOT NULL, data TEXT);
+CREATE TABLE IF NOT EXISTS mode_log (
+    update_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, stopped TEXT NOT NULL, applied INTEGER NOT NULL,
+    ts INTEGER NOT NULL);
 """
 
 
@@ -181,15 +184,24 @@ class Store:
         """Проверка повтора, «СТОП», суточного лимита и создание задачи — одной транзакцией.
         Возвращает (номер, ""), (номер, "existing") или (None, причина).
 
-        Повтор — это вызов с уже записанным ключом key либо с тем же текстом в том же ходе
-        разговора turn_id. Повтор возвращает прежний номер: второй задачи нет, лимит не тратится,
-        «СТОП» не мешает (новой задачи не появляется)."""
+        Повтор — тот же текст в том же ходе разговора turn_id либо уже записанный ключ key с тем же
+        текстом. Повтор возвращает прежний номер: второй задачи нет, лимит не тратится, «СТОП» не
+        мешает (новой задачи не появляется).
+
+        Ключ занят задачей с ДРУГИМ текстом — (None, "conflict"): после сбоя модель повторила ход
+        в другом порядке или другими словами. Ядро не может знать, та ли это задача, поэтому ни
+        новую не создаёт, ни чужой номер не возвращает."""
         now = int(time.time())
         with self.tx() as c:
-            row = c.execute("SELECT id FROM tasks WHERE idem_key=?", (key,)).fetchone() if key else None
-            if not row and turn_id is not None:
+            row = None
+            if turn_id is not None:
                 row = c.execute("SELECT id FROM tasks WHERE turn_id=? AND text=? ORDER BY rowid LIMIT 1",
                                 (turn_id, text)).fetchone()
+            if not row and key:
+                taken = c.execute("SELECT id, text FROM tasks WHERE idem_key=?", (key,)).fetchone()
+                if taken and taken[1] != text:
+                    return None, "conflict"
+                row = taken
             if row:
                 return row[0], "existing"
             if self._stopped(c):
@@ -204,6 +216,42 @@ class Store:
             c.execute("INSERT INTO tasks(id,text,status,created_at,updated_at,idem_key,turn_id) "
                       "VALUES(?,?,?,?,?,?,?)", (task_id, text, "создана", now, now, key, turn_id))
             return task_id, ""
+
+    def apply_mode(self, update_id: int, kind: str) -> dict:
+        """Команда владельца «стоп» или «продолжить» — одной транзакцией, без сети.
+
+        Вызывается в потоке приёма Telegram сразу, в порядке прихода сообщений, поэтому порядок
+        смены режима задаёт порядок команд, а не скорость GitHub и Telegram. Повторный вызов с тем
+        же update_id (ядро упало и снова получило сообщение) ничего не меняет и возвращает прежний
+        итог. Команда старее последней применённой режим не меняет (applied=0).
+        Возвращает {"kind", "stopped": [номера задач], "applied": 0|1}."""
+        if kind not in ("stop", "go"):
+            raise ValueError("kind должен быть stop или go")
+        marks = ",".join("?" * len(FINAL))
+        with self.tx() as c:
+            row = c.execute("SELECT kind, stopped, applied FROM mode_log WHERE update_id=?", (update_id,)).fetchone()
+            if row:
+                return {"kind": row[0], "stopped": json.loads(row[1]), "applied": row[2]}
+            last = c.execute("SELECT value FROM kv WHERE key='mode_update_id'").fetchone()
+            applied = int(not last or update_id > int(last[0]))
+            ids: list[str] = []
+            if applied and kind == "stop":
+                c.execute("INSERT INTO kv(key,value) VALUES('stopped','1') ON CONFLICT(key) DO UPDATE SET value='1'")
+                ids = [r[0] for r in c.execute(f"SELECT id FROM tasks WHERE status NOT IN ({marks})", FINAL)]
+                c.execute(f"UPDATE tasks SET status='остановлена', updated_at=? WHERE status NOT IN ({marks})",
+                          (int(time.time()), *FINAL))
+            elif applied:
+                c.execute("INSERT INTO kv(key,value) VALUES('stopped','0') ON CONFLICT(key) DO UPDATE SET value='0'")
+            if applied:
+                c.execute("INSERT INTO kv(key,value) VALUES('mode_update_id',?) "
+                          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(update_id),))
+            c.execute("INSERT INTO mode_log(update_id,kind,stopped,applied,ts) VALUES(?,?,?,?,?)",
+                      (update_id, kind, json.dumps(ids), applied, int(time.time())))
+            return {"kind": kind, "stopped": ids, "applied": applied}
+
+    def mode_result(self, update_id: int) -> dict | None:
+        row = self._x("SELECT kind, stopped, applied FROM mode_log WHERE update_id=?", (update_id,)).fetchone()
+        return {"kind": row[0], "stopped": json.loads(row[1]), "applied": row[2]} if row else None
 
     def turn_tasks(self, turn_id: int) -> list[list[str]]:
         """Задачи, поставленные Стронгом за ход разговора turn_id: [[номер, начало текста], …].

@@ -34,11 +34,13 @@ def _call(method: str, path: str, data: dict | None = None) -> dict:
 
 
 @mcp.tool()
-def create_task(text: str) -> str:
+def create_task(text: str, turn: int) -> str:
     """Поставить задачу на программирование в песочнице (облачная задача Claude Code).
     Используй, только когда владелец явно просит что-то сделать в коде песочницы.
-    Текст — понятное задание: что сделать и как проверить."""
-    r = _call("POST", "/task", {"text": text})
+    text — понятное задание: что сделать и как проверить.
+    turn — число из метки [STRONG ход N] в конце последнего сообщения владельца. Без него
+    или с чужим номером ядро задачу не примет."""
+    r = _call("POST", "/task", {"text": text, "turn": turn})
     if "task_id" in r:
         if r.get("existing"):
             return (f"Задача {r['task_id']} уже принята ядром раньше: повторный вызов вторую задачу не создаёт. "

@@ -52,3 +52,12 @@ def test_executor_instruction_matches_the_hook():
 def test_hermes_knows_the_go_command():
     """Этап А (9.5): на просьбу продолжить Стронг отвечал «может только владелец» без команды."""
     assert "/go" in (ROOT / "hermes/SOUL.md").read_text(encoding="utf-8")
+
+
+def test_strong_passes_the_turn_number():
+    """Ответ GPT на PR #5 (п. 2): create_task принимается только с номером текущего хода. Стронг берёт
+    его из метки в сообщении владельца — значит, и инструмент, и правила Стронга должны о ней знать."""
+    soul = (ROOT / "hermes/SOUL.md").read_text(encoding="utf-8")
+    mcp = (ROOT / "core/mcp_strong.py").read_text(encoding="utf-8")
+    assert "[STRONG ход N]" in soul and "turn" in soul
+    assert "def create_task(text: str, turn: int)" in mcp and '"turn": turn' in mcp
