@@ -234,20 +234,26 @@ STOP_TRIES = 2            # «СТОП» при сбое отправки пов
 
 def publish_flag() -> None:
     """Флаг по режиму в базе. Публикации идут по одной (_flag_lock), но «СТОП» не ждёт зависшую
-    отправку «ИДИ»: прерывает её. Режим перепроверяется прямо перед отправкой: если он сменился,
-    сформированный флаг не уходит, публикуется флаг по новому режиму."""
+    отправку «ИДИ»: прерывает её. Прямо перед отправкой (под замком прерывания) сверяются режим и
+    ревизия режима: если что-то сменилось — даже GO → STOP → GO, — собранный флаг не уходит,
+    публикуется флаг по новому состоянию."""
     if is_stopped():
         flagkeeper.abort_go()
     with _flag_lock:
         attempt = 0
         while True:
             attempt += 1
+            rev = store.mode_rev()            # сначала ревизия, потом режим и разрешения
             state = "STOP" if is_stopped() else "GO"
             tasks = {} if state == "STOP" else store.active_permissions()
             seq = store.incr("flag_seq")
+
+            def still_current(s=state, r=rev) -> bool:
+                return store.mode_rev() == r and is_stopped() == (s == "STOP")
+
             try:
                 flagkeeper.publish(S.FLAG_REPO_DIR, S.GIT_REMOTE, S.FLAG_PRIVATE.read_bytes(), state, seq, S.REPO,
-                                   tasks=tasks, still_current=lambda s=state: is_stopped() == (s == "STOP"),
+                                   tasks=tasks, still_current=still_current,
                                    push_timeout=GO_PUSH_TIMEOUT if state == "GO" else STOP_PUSH_TIMEOUT)
                 break
             except flagkeeper.Superseded:

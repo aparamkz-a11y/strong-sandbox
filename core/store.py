@@ -251,9 +251,20 @@ class Store:
             if applied:
                 c.execute("INSERT INTO kv(key,value) VALUES('mode_update_id',?) "
                           "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(update_id),))
+                self._bump_rev(c)
             c.execute("INSERT INTO mode_log(update_id,kind,stopped,applied,ts) VALUES(?,?,?,?,?)",
                       (update_id, kind, json.dumps(ids), applied, int(time.time())))
             return {"kind": kind, "stopped": ids, "applied": applied}
+
+    @staticmethod
+    def _bump_rev(c) -> None:
+        c.execute("INSERT INTO kv(key,value) VALUES('mode_rev','1') "
+                  "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+
+    def mode_rev(self) -> int:
+        """Ревизия режима: растёт при каждой смене режима и каждой остановке задач. Флаг, собранный
+        при одной ревизии, не отправляется, если она успела смениться (даже GO → STOP → GO)."""
+        return int(self.get("mode_rev", "0"))
 
     def mode_result(self, update_id: int) -> dict | None:
         row = self._x("SELECT kind, stopped, applied FROM mode_log WHERE update_id=?", (update_id,)).fetchone()
@@ -343,6 +354,7 @@ class Store:
             ids = [r[0] for r in c.execute(f"SELECT id FROM tasks WHERE status NOT IN ({marks})", FINAL)]
             c.execute(f"UPDATE tasks SET status='остановлена', updated_at=? WHERE status NOT IN ({marks})",
                       (int(time.time()), *FINAL))
+            self._bump_rev(c)
             return ids
 
     def fire_end(self, task_id: str, gen: int, kind: str, detail: str, session_url: str | None,

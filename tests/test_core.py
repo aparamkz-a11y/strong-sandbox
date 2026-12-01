@@ -198,6 +198,46 @@ def test_apply_mode_keeps_the_order_of_commands(tmp_path):
         s.apply_mode(13, "status")
 
 
+
+def test_go_stop_go_during_flag_preparation(tmp_path, monkeypatch):
+    """Ответ GPT на третий коммит PR #5: пока «ИДИ» с разрешением задачи собирается, приходят «СТОП»
+    (задача остановлена) и снова «ИДИ». Режим опять GO, но собранный флаг устарел: в нём разрешение
+    остановленной задачи. Он не уходит (ревизия режима сменилась); уходит новый «ИДИ» без этой задачи."""
+    import subprocess
+    from core import flag
+    app.store = Store(tmp_path / "db.sqlite")
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    private_pem, public_pem = flag.generate_keypair()
+    pem = tmp_path / "flag_private.pem"
+    pem.write_bytes(private_pem)
+    monkeypatch.setattr(app.S, "FLAG_REPO_DIR", tmp_path / "flagrepo")
+    monkeypatch.setattr(app.S, "GIT_REMOTE", str(origin))
+    monkeypatch.setattr(app.S, "FLAG_PRIVATE", pem)
+    monkeypatch.setattr(app.S, "REPO", "owner/sandbox")
+    task, _ = app.store.create_task_limited("задача", 6)
+    app.store.update_task(task, gen=1, status="в работе")
+    assert app.store.apply_mode(10, "go")["applied"] == 1
+    real_sign, signed = flag.sign, []
+
+    def sign(*a, **k):
+        signed.append(dict(k.get("tasks") or {}))
+        if len(signed) == 1:                        # «ИДИ» с разрешением задачи уже собран
+            assert app.store.apply_mode(11, "stop")["stopped"] == [task]
+            assert app.store.apply_mode(12, "go")["applied"] == 1
+        return real_sign(*a, **k)
+
+    monkeypatch.setattr(flag, "sign", sign)
+    app.publish_flag()
+    text = subprocess.run(["git", "--git-dir", str(origin), "show", "strong-flag:flag.txt"],
+                          capture_output=True, text=True).stdout
+    assert signed == [{task: 1}, {}], signed
+    ok, _, f = flag.verify(public_pem, text, "owner/sandbox")
+    assert ok and f.state == "GO" and f.tasks == {}
+    assert not flag.verify(public_pem, text, "owner/sandbox", task=task, gen=1)[0]
+    events = [r[0] for r in app.store._x("SELECT event FROM journal").fetchall()]
+    assert events.count("flag_superseded") == 1
+
 def test_idempotent_create_is_atomic(tmp_path):
     db = tmp_path / "db.sqlite"
     stores = [Store(db) for _ in range(4)]

@@ -424,3 +424,28 @@ def test_flag_is_not_sent_if_mode_changed_before_push(world):
         flagkeeper.publish(world["tmp"] / "flagrepo", str(world["origin"]), world["private"], "GO", 2, REPO,
                            still_current=lambda: False)
     assert '"state":"STOP"' in origin_flag(world) and '"seq":1' in origin_flag(world)
+
+
+def test_stop_between_last_check_and_push_registration(world):
+    """Ответ GPT на третий коммит PR #5: «СТОП» записан в базу сразу после последней проверки режима,
+    но до того, как отправка «ИДИ» зарегистрирована. Прерывание не должно промахнуться: оно ждёт
+    регистрации (общий замок с проверкой) и обрывает отправку; «ИДИ» на GitHub не появляется."""
+    world["publish"]("GO", 1, tasks={"T-0001": 1})
+    hang_on_go(world["origin"], 30)
+    aborted = {}
+    stopper = threading.Thread(target=lambda: aborted.update(result=flagkeeper.abort_go()))
+
+    def still_current():
+        stopper.start()          # проверка уже решила «режим прежний», и тут приходит «СТОП»
+        stopper.join(0.5)
+        return True
+
+    started = time.time()
+    with pytest.raises(flagkeeper.Superseded):
+        flagkeeper.publish(world["tmp"] / "flagrepo", str(world["origin"]), world["private"], "GO", 2, REPO,
+                           tasks={"T-0001": 1}, still_current=still_current, push_timeout=5)
+    stopper.join(5)
+    assert aborted.get("result") is True
+    assert time.time() - started < 5
+    assert '"seq":1' in origin_flag(world)           # прерванный «ИДИ» не дошёл
+    assert flagkeeper.abort_go() is False

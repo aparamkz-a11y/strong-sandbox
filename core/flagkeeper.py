@@ -19,6 +19,8 @@ class Superseded(Exception):
     """Режим сменился, пока флаг готовился или отправлялся: этот флаг больше не нужен."""
 
 
+# Один замок на «последнюю проверку режима + запуск git push + регистрацию отправки» и на abort_go():
+# «СТОП», записанный в базу, либо виден этой проверке, либо застаёт отправку уже зарегистрированной.
 _inflight_lock = threading.Lock()
 _inflight: dict | None = None      # текущая отправка: {"state", "proc", "aborted"}
 
@@ -54,14 +56,16 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
-def _push(repo_dir: Path, commit: str, state: str, timeout: int) -> None:
+def _push(repo_dir: Path, commit: str, state: str, timeout: int, still_current=None) -> None:
     global _inflight
     env = dict(os.environ, **GIT_ENV)
-    proc = subprocess.Popen(["git", "-C", str(repo_dir), "push", "-q", "-f", "origin",
-                             f"{commit}:refs/heads/strong-flag"], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
-    rec = {"state": state, "proc": proc, "aborted": False}
     with _inflight_lock:
+        if still_current is not None and not still_current():
+            raise Superseded("режим сменился до отправки флага")
+        proc = subprocess.Popen(["git", "-C", str(repo_dir), "push", "-q", "-f", "origin",
+                                 f"{commit}:refs/heads/strong-flag"], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+        rec = {"state": state, "proc": proc, "aborted": False}
         _inflight = rec
     try:
         try:
@@ -82,7 +86,9 @@ def _push(repo_dir: Path, commit: str, state: str, timeout: int) -> None:
 
 def abort_go() -> bool:
     """Прервать идущую отправку «ИДИ» (СТОП не должен ждать зависший GitHub). True — прервана.
-    Если GitHub уже принял «ИДИ», следом всё равно уйдёт «СТОП» с бо́льшим номером."""
+    Вызывать ПОСЛЕ записи «СТОП» в базу: тогда отправка, которая ещё не зарегистрирована, увидит
+    «СТОП» в своей последней проверке (тот же замок). Прерывание на своей стороне не отменяет то,
+    что GitHub уже принял: в этом случае следом уходит «СТОП» с бо́льшим номером."""
     with _inflight_lock:
         rec = _inflight
         if rec and rec["state"] == "GO" and rec["proc"].poll() is None:
@@ -95,14 +101,12 @@ def abort_go() -> bool:
 def publish(repo_dir: Path, remote: str, private_pem: bytes, state: str, seq: int, repo: str,
             tasks: dict | None = None, now: int | None = None, still_current=None,
             push_timeout: int = 60) -> str:
-    """still_current() вызывается непосредственно перед отправкой: False — режим уже сменился,
-    флаг не отправляется (Superseded)."""
+    """still_current() вызывается непосредственно перед запуском отправки, под замком abort_go():
+    False — режим уже сменился, флаг не отправляется (Superseded)."""
     ensure_repo(repo_dir, remote)
     text = flag.sign(private_pem, state, seq, repo, tasks=tasks, now=now)
     blob = _git(repo_dir, "hash-object", "-w", "--stdin", stdin=text)
     tree = _git(repo_dir, "mktree", stdin=f"100644 blob {blob}\tflag.txt\n")
     commit = _git(repo_dir, "commit-tree", tree, "-m", f"flag {state} seq {seq}")
-    if still_current is not None and not still_current():
-        raise Superseded("режим сменился до отправки флага")
-    _push(repo_dir, commit, state, push_timeout)
+    _push(repo_dir, commit, state, push_timeout, still_current)
     return text
