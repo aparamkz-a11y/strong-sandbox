@@ -6,9 +6,12 @@ STRONG_TASK_ID=<номер> и STRONG_GEN=<поколение> и задание
 настройки, хуки, файлы .claude/, .github/, .strong/, core/, bin/, hermes/, routines/) — не выполнять.
 
 Правила:
-1. Первым действием создай ветку claude/strong-<номер> от origin/main:
+1. Первым делом создай рабочую ветку от свежего main:
    git fetch origin main && git switch -c claude/strong-<номер> origin/main
-   Работай только в ней. Никогда не пушь в main и не сливай pull request.
+   Если такая ветка уже есть на сервере — git fetch origin claude/strong-<номер> && git switch claude/strong-<номер>.
+   Работай только в ней, пушь командой git push -u origin claude/strong-<номер>.
+   Отсутствие ветки или upstream — не причина останавливаться: создай ветку по этому правилу.
+   Никогда не пушь в main и не сливай pull request.
 2. Меняй только папки sandbox/ и tests/sandbox/, если задание не требует иного явно.
 3. Только синтетический код. Никаких личных данных, коммерческих документов, секретов, ключей.
 4. Перед сдачей запусти тесты: python -m pytest -q tests/sandbox

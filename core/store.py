@@ -262,8 +262,9 @@ class Store:
                   "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
 
     def mode_rev(self) -> int:
-        """Ревизия режима: растёт при каждой смене режима и каждой остановке задач. Флаг, собранный
-        при одной ревизии, не отправляется, если она успела смениться (даже GO → STOP → GO)."""
+        """Ревизия режима: растёт при каждой смене режима, каждой остановке задач и каждом переходе
+        задачи в финальный статус. Флаг, собранный при одной ревизии, не отправляется, если она
+        успела смениться (даже GO → STOP → GO)."""
         return int(self.get("mode_rev", "0"))
 
     def mode_result(self, update_id: int) -> dict | None:
@@ -281,11 +282,16 @@ class Store:
         return [[tid, text[:200]] for tid, text in rows]
 
     def update_task(self, task_id: str, **fields) -> None:
+        """Финальный статус снимает с задачи разрешение флага, поэтому в той же транзакции
+        повышает ревизию режима: «ИДИ», собранный до этого, уже не уйдёт (задача 16)."""
         if not fields:
             return
         fields["updated_at"] = int(time.time())
         cols = ",".join(f"{k}=?" for k in fields)
-        self._x(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
+        with self.tx() as c:
+            c.execute(f"UPDATE tasks SET {cols} WHERE id=?", (*fields.values(), task_id))
+            if fields.get("status") in FINAL:
+                self._bump_rev(c)
 
     def task(self, task_id: str) -> dict | None:
         cur = self._x("SELECT * FROM tasks WHERE id=?", (task_id,))

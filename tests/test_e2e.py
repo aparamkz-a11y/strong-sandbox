@@ -245,6 +245,16 @@ def env(tmp_path):
 
     yield {"start": start, "origin": origin, "state": state, "flag_ok": flag_ok, "pair": pair, "env": e,
            "rows": rows, "base": base}
+    # Диагностика: pytest показывает этот вывод только у упавшего теста (задача 17 — в CI было не
+    # видно, почему не опубликован флаг).
+    try:
+        print("flag_error / flag_retry:", rows("SELECT event, data FROM journal "
+                                               "WHERE event IN ('flag_error','flag_retry') ORDER BY id"))
+    except Exception as err:
+        print("журнал недоступен:", err)
+    log = state / "core.log"
+    if log.exists():
+        print("core.log (хвост):\n" + "\n".join(log.read_text(errors="replace").splitlines()[-40:]))
     for p in procs:
         if p.poll() is None:
             p.kill()
