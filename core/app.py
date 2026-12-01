@@ -47,11 +47,29 @@ class RedactFilter(logging.Filter):
         return True
 
 
+class CancelNoiseFilter(logging.Filter):
+    """«СТОП» отменяет процесс задачи, и DBOS пишет об этом ошибку с трассировкой на 40 строк.
+    Для процессов задач (task-…) отмена — штатный исход: оставляем одну строку уровня INFO.
+    Остальные ошибки DBOS не трогаем."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        exc = record.exc_info[1] if record.exc_info else None
+        if (type(exc).__name__ == "DBOSAwaitedWorkflowCancelledError"
+                and str(getattr(exc, "workflow_id", "")).startswith("task-")):
+            record.msg = f"процесс {exc.workflow_id} отменён командой «СТОП» — штатно"
+            record.args = ()
+            record.levelno, record.levelname = logging.INFO, "INFO"
+            record.exc_info = record.exc_text = None
+        return True
+
+
 def install_redaction() -> None:
-    """Фильтр на все обработчики журналов, включая DBOS и urllib3."""
+    """Фильтры на все обработчики журналов, включая DBOS и urllib3."""
     loggers = [logging.getLogger()] + [logging.getLogger(n) for n in list(logging.root.manager.loggerDict)]
     for lg in loggers:
         for h in getattr(lg, "handlers", []):
+            if not any(isinstance(f, CancelNoiseFilter) for f in h.filters):
+                h.filters.insert(0, CancelNoiseFilter())   # раньше RedactFilter: тот убирает exc_info
             if not any(isinstance(f, RedactFilter) for f in h.filters):
                 h.addFilter(RedactFilter())
 
@@ -61,14 +79,40 @@ def event(name: str, **data) -> None:
 
 
 # ---------------------------------------------------------------- разбор команд
+STOP_WORDS = {"/stop", "/стоп", "стоп", "stop", "остановись", "хватит", "отмена", "остановить все",
+              "остановись пожалуйста"}
+GO_WORDS = {"/go", "go", "/продолжить", "продолжить", "продолжай", "продолжаем", "/continue", "continue"}
+STATUS_WORDS = {"/status", "/статус", "статус", "status"}
+STOP_HINT = "Сейчас действует «СТОП». Отправьте /go (или «продолжить»), чтобы снова ставить задачи."
+FLAG_LATER = f" Флаг пока не опубликован: нет связи с GitHub. Повторяю каждые {flag.HEARTBEAT} с."
+
+
+def command_word(text: str, commas: bool = True) -> str:
+    """Сообщение в виде, в котором оно сравнивается со списками команд: строчные буквы, «ё» как «е»,
+    без лишних пробелов, знаков . и ! в конце и без @имя_бота у команд с косой чертой.
+    commas=False — запятые тоже не считаются (только для списка остановки)."""
+    low = (text or "").lower().replace("ё", "е")
+    if not commas:
+        low = low.replace(",", " ")
+    word = " ".join(low.split()).rstrip(" .!")
+    if word.startswith("/"):
+        word = word.split("@", 1)[0]      # /go@StrongBBbot
+    return word
+
+
 def route(text: str) -> tuple[str, str]:
+    """Команды — только сообщения, целиком совпавшие со списками. «Стоп!», «продолжай.» и
+    «Остановись, пожалуйста» — команды; «остановись на минуту» или «хватит на сегодня» — нет:
+    такое сообщение уходит в разговор. Ошибка в сторону «СТОП» безопасна, в сторону «ИДИ» — нет,
+    поэтому список остановки шире списка продолжения."""
     t = (text or "").strip()
     low = t.lower()
-    if low in ("/stop", "/стоп", "стоп"):
+    word = command_word(t)
+    if command_word(t, commas=False) in STOP_WORDS:
         return "stop", ""
-    if low in ("/go", "/продолжить", "продолжить"):
+    if word in GO_WORDS:
         return "go", ""
-    if low in ("/status", "/статус", "статус"):
+    if word in STATUS_WORDS:
         return "status", ""
     if low.startswith("/pair"):
         return "pair", t[5:].strip()
@@ -119,6 +163,43 @@ def validate_report(text: str, task_id: str) -> tuple[dict | None, str]:
     return data, ""
 
 
+# ---------------------------------------------------------------- один ход разговора
+_turn_lock = threading.Lock()      # ходы Hermes идут по одному: история разговора линейна
+_turn_guard = threading.Lock()
+_turn: list | None = None          # [update_id хода, сколько раз Стронг вызвал create_task]; None — хода нет
+
+
+def turn_open(update_id: int) -> None:
+    """В памяти процесса — только отметка «сейчас идёт ход такой-то». Сама связь «задача ↔ ход»
+    пишется в базу (tasks.turn_id), и подтверждение владельцу собирается из базы."""
+    global _turn
+    with _turn_guard:
+        _turn = [int(update_id), 0]
+
+
+def turn_close() -> None:
+    global _turn
+    with _turn_guard:
+        _turn = None
+
+
+def turn_key() -> tuple[str | None, int | None]:
+    """Ключ идемпотентности для задачи, которую Стронг ставит прямо сейчас: (ключ, ход).
+    Ключ формирует ядро: «turn:<update_id>:<номер вызова в этом ходе>». Если ядро упало и ход
+    выполняется заново, вызовы снова считаются с нуля и получают прежние ключи — второй задачи
+    не будет. (None, None) — хода нет: задача без ключа, ядро сообщит о ней сразу."""
+    with _turn_guard:
+        if _turn is None:
+            return None, None
+        n = _turn[1]
+        _turn[1] += 1
+        return f"turn:{_turn[0]}:{n}", _turn[0]
+
+
+def accepted_note(tasks: list | None) -> str:
+    return "\n".join(f"Задача {tid} принята (поставил Стронг): {text}" for tid, text in tasks or [])
+
+
 # ---------------------------------------------------------------- флаг
 _flag_lock = threading.Lock()
 
@@ -157,33 +238,50 @@ def notify(text: str) -> None:
 
 
 @DBOS.step()
-def step_hermes(user_text: str) -> dict:
+def step_hermes(update_id: int, user_text: str) -> dict:
     if not store.take("model_calls", S.MAX_MODEL_CALLS_PER_DAY):
         event("model_limit")
         return {"ok": False, "reason": f"суточный лимит обращений к модели ({S.MAX_MODEL_CALLS_PER_DAY})",
-                "retry_at": None}
+                "retry_at": None, "accepted": []}
     hermes = clients.Hermes(S.HERMES_URL, S.read_secret_file(S.HERMES_KEY_FILE))
-    messages = store.last_history(S.HISTORY_TURNS) + [{"role": "user", "content": user_text}]
-    try:
-        text, model = hermes.chat(messages)
-    except clients.HermesUnavailable as e:
-        event("hermes_unavailable", reason=e.reason, retry_at=e.retry_at)
-        return {"ok": False, "reason": e.reason, "retry_at": e.retry_at}
-    store.add_history("user", user_text)
-    store.add_history("assistant", text, model)
-    event("hermes_answer", model=model)
-    return {"ok": True, "text": text, "model": model}
+    with _turn_lock:
+        messages = store.last_history(S.HISTORY_TURNS) + [{"role": "user", "content": user_text}]
+        failure = None
+        turn_open(update_id)
+        try:
+            text, model, model_real = hermes.chat(messages)
+        except clients.HermesUnavailable as e:
+            failure = e
+        finally:
+            turn_close()
+        # Задачи этого хода — из базы: включая поставленные до падения ядра, если шаг выполняется заново.
+        accepted = store.turn_tasks(update_id)
+        if failure:
+            event("hermes_unavailable", reason=failure.reason, retry_at=failure.retry_at)
+            return {"ok": False, "reason": failure.reason, "retry_at": failure.retry_at, "accepted": accepted}
+        store.add_history("user", user_text)
+        store.add_history("assistant", text, model)
+    if not model_real:
+        log.warning("настоящая модель Hermes не получена, в журнале псевдоним «%s»", model)
+    event("hermes_answer", model=model, model_real=model_real)
+    return {"ok": True, "text": text, "model": model, "accepted": accepted}
 
 
 @DBOS.step()
-def step_new_task(text: str) -> dict:
-    task_id, why = store.create_task_limited(text, S.MAX_TASKS_PER_DAY)
+def step_new_task(text: str, key: str | None = None, turn_id: int | None = None) -> dict:
+    """key — ключ идемпотентности. Шаг может выполниться второй раз (ядро упало после записи задачи,
+    но до записи итога шага): с тем же ключом вернётся прежняя задача, existing=True."""
+    task_id, why = store.create_task_limited(text, S.MAX_TASKS_PER_DAY, key=key, turn_id=turn_id)
     if why == "stopped":
-        return {"ok": False, "reason": "Сейчас действует «СТОП». Напишите «продолжить», чтобы снова ставить задачи."}
+        return {"ok": False, "why": "stopped", "reason": STOP_HINT}
     if not task_id:
-        return {"ok": False, "reason": f"лимит этапа А: не больше {S.MAX_TASKS_PER_DAY} задач в сутки"}
+        return {"ok": False, "why": "limit",
+                "reason": f"лимит этапа А: не больше {S.MAX_TASKS_PER_DAY} задач в сутки"}
+    if why == "existing":
+        event("task_replayed", task_id=task_id, key=key)
+        return {"ok": True, "task_id": task_id, "existing": True}
     event("task_created", task_id=task_id)
-    return {"ok": True, "task_id": task_id}
+    return {"ok": True, "task_id": task_id, "existing": False}
 
 
 @DBOS.step()
@@ -343,14 +441,21 @@ def handle_update(update_id: int) -> str:
         return "ignored"
 
     if kind == "stop":
-        stopped = step_stop()
-        step_send(chat_id, f"СТОП. Новые запуски запрещены, флаг «СТОП» опубликован. Остановлено задач: {stopped}. "
-                           "Исполнители заблокируются хуком перед следующим действием.")
+        res = step_stop()
+        if res["flag"]:
+            step_send(chat_id, f"СТОП. Новые запуски запрещены, флаг «СТОП» опубликован. "
+                               f"Остановлено задач: {res['stopped']}. Хук заблокирует исполнителей: "
+                               "перед командами терминала и действиями вне песочницы — сразу, "
+                               "перед чтением и правкой файлов — в течение 5 секунд.")
+        else:
+            step_send(chat_id, f"СТОП. Новые запуски запрещены. Остановлено задач: {res['stopped']}." + FLAG_LATER
+                               + f" Исполнители остановятся сами: разрешение живёт не дольше {flag.GO_TTL} с.")
         return "stop"
     if kind == "go":
-        step_go()
-        step_send(chat_id, "Продолжаю. Флаг «ИДИ» опубликован. Остановленные задачи не возобновляются — "
-                           "их сеансы флаг больше не пустит. Нужное поставьте заново.")
+        res = step_go()
+        step_send(chat_id, "Продолжаю. " + ("Флаг «ИДИ» опубликован." if res["flag"] else FLAG_LATER.strip())
+                           + " Остановленные задачи не возобновляются — их сеансы флаг больше не пустит. "
+                             "Нужное поставьте заново.")
         return "go"
     if kind == "status":
         step_send(chat_id, step_status_text())
@@ -360,9 +465,9 @@ def handle_update(update_id: int) -> str:
         return "already"
     if kind == "task":
         if step_is_stopped():
-            step_send(chat_id, "Сейчас действует «СТОП». Напишите «продолжить», чтобы снова ставить задачи.")
+            step_send(chat_id, STOP_HINT)
             return "stopped"
-        created = step_new_task(arg)
+        created = step_new_task(arg, f"upd:{update_id}")
         if not created["ok"]:
             step_send(chat_id, created["reason"])
             return "limit"
@@ -372,12 +477,14 @@ def handle_update(update_id: int) -> str:
     if not text:
         step_send(chat_id, "Голосовые сообщения на этапе А не обрабатываются. Напишите текстом.")
         return "voice"
-    answer = step_hermes(text)
+    answer = step_hermes(update_id, text)
+    note = accepted_note(answer.get("accepted"))   # одно сообщение: ответ Стронга и запись ядра о задаче
     if answer["ok"]:
-        step_send(chat_id, answer["text"] or "…")
+        step_send(chat_id, "\n\n".join(p for p in (answer["text"], note) if p) or "…")
         return "chat"
     when = fmt_time(answer.get("retry_at"))
-    step_send(chat_id, f"Сейчас не могу ответить по существу: {answer['reason']}."
+    step_send(chat_id, (note + "\n\n" if note else "")
+                       + f"Сейчас не могу ответить по существу: {answer['reason']}."
                        + (f" Модель вернётся примерно в {when} по Астане." if when else "")
                        + " Работают команды: «статус», «стоп», «продолжить», «задача: …».")
     return "fallback"
@@ -416,24 +523,42 @@ def step_pair(user_id: int, chat_id: int, code: str) -> str:
     return outcome
 
 
-@DBOS.step()
-def step_stop() -> int:
-    stopped = store.stop_all()   # режим «СТОП» и остановка задач — одной транзакцией
-    for task_id in stopped:
-        try:
-            DBOS.cancel_workflow(f"task-{task_id}")
-        except Exception as e:
-            log.warning("отмена task-%s: %s", task_id, e)
-    publish_flag()   # «СТОП» без разрешений; задачи сняты — «Продолжить» их не оживит
-    event("stop", cancelled=len(stopped))
-    return len(stopped)
+_mode_lock = threading.Lock()   # «стоп» и «продолжить» выполняются по одному, от начала до конца
+
+
+def publish_mode_flag() -> bool:
+    """Флаг сразу после смены режима. Нет связи с GitHub — не падаем: режим уже записан в базе,
+    владелец получит ответ, а флаг опубликует flag_loop (он читает режим из базы)."""
+    try:
+        publish_flag()
+        return True
+    except Exception as e:
+        log.error("флаг после смены режима не опубликован: %s", e)
+        event("flag_error", error=str(e)[:300])
+        return False
 
 
 @DBOS.step()
-def step_go() -> None:
-    store.set("stopped", "0")
-    publish_flag()
-    event("go")
+def step_stop() -> dict:
+    with _mode_lock:
+        stopped = store.stop_all()   # режим «СТОП» и остановка задач — одной транзакцией
+        for task_id in stopped:
+            try:
+                DBOS.cancel_workflow(f"task-{task_id}")
+            except Exception as e:
+                log.warning("отмена task-%s: %s", task_id, e)
+        published = publish_mode_flag()   # «СТОП» без разрешений; задачи сняты — «Продолжить» их не оживит
+        event("stop", cancelled=len(stopped), flag=published)
+        return {"stopped": len(stopped), "flag": published}
+
+
+@DBOS.step()
+def step_go() -> dict:
+    with _mode_lock:
+        store.set("stopped", "0")
+        published = publish_mode_flag()
+        event("go", flag=published)
+        return {"flag": published}
 
 
 @DBOS.step()
@@ -452,6 +577,23 @@ def start_task(task_id: str) -> None:
 
 
 # ---------------------------------------------------------------- приём Telegram
+def dispatch_update(uid: int, text: str) -> None:
+    """Повторный старт с тем же номером процесса ничего не повторит (DBOS вернёт прежний итог).
+
+    «Стоп» и «продолжить» выполняются прямо в потоке приёма: следующее сообщение не начнёт
+    обрабатываться, пока команда не выполнена до конца. Поэтому «стоп» → «продолжить» и
+    «продолжить» → «стоп» дают режим по последней команде, как бы быстро они ни пришли.
+    Остальные сообщения обрабатываются параллельно: долгий ответ Hermes не задерживает «стоп»."""
+    with SetWorkflowID(f"upd-{uid}"):
+        if route(text)[0] not in ("stop", "go"):
+            DBOS.start_workflow(handle_update, uid)
+            return
+        try:
+            handle_update(uid)
+        except Exception as e:   # итог процесса записан в DBOS; приём не останавливаем
+            log.error("команда режима upd-%s: %s", uid, type(e).__name__)
+
+
 def poll_loop(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         try:
@@ -460,10 +602,10 @@ def poll_loop(stop_event: threading.Event) -> None:
                 uid = int(u["update_id"])
                 msg = u.get("message") or {}
                 chat = msg.get("chat") or {}
+                text = msg.get("text") or ""
                 store.save_update(uid, chat.get("id", 0), chat.get("type", ""),
-                                  (msg.get("from") or {}).get("id", 0), msg.get("text") or "")
-                with SetWorkflowID(f"upd-{uid}"):
-                    DBOS.start_workflow(handle_update, uid)   # повторный старт с тем же ID ничего не повторит
+                                  (msg.get("from") or {}).get("id", 0), text)
+                dispatch_update(uid, text)
                 store.set("tg_offset", uid + 1)                   # подтверждаем только после записи
         except clients.TelegramError as e:
             if e.status == 409:
@@ -514,19 +656,21 @@ class CoreAPI(BaseHTTPRequestHandler):
             text = str(data.get("text", "")).strip()
             if not text:
                 return self._reply(400, {"error": "пустое задание"})
-            if is_stopped():
-                return self._reply(409, {"error": "действует СТОП"})
-            created = step_new_task(text)
+            key, turn_id = turn_key()
+            created = step_new_task(text, key, turn_id)
             if not created["ok"]:
-                code = 409 if "СТОП" in created["reason"] else 429
-                return self._reply(code, {"error": created["reason"]})
-            start_task(created["task_id"])
-            notify(f"Задача {created['task_id']} принята (поставил Стронг): {text[:200]}")
-            return self._reply(200, {"task_id": created["task_id"]})
+                if created["why"] == "stopped":
+                    return self._reply(409, {"error": "действует СТОП; снимает его только владелец командой /go"})
+                return self._reply(429, {"error": created["reason"]})
+            start_task(created["task_id"])   # номер процесса = номер задачи: второй раз не запустится
+            if turn_id is None and not created["existing"]:   # вне хода Стронга — сообщить сразу
+                notify(accepted_note([[created["task_id"], text[:200]]]))
+            return self._reply(200, {"task_id": created["task_id"], "existing": created["existing"]})
         if self.path == "/stop":
-            count = step_stop()
-            notify(f"СТОП по команде Стронга. Остановлено задач: {count}.")
-            return self._reply(200, {"stopped": count})
+            res = step_stop()
+            notify(f"СТОП по команде Стронга. Остановлено задач: {res['stopped']}."
+                   + ("" if res["flag"] else FLAG_LATER))
+            return self._reply(200, {"stopped": res["stopped"]})
         self._reply(404, {"error": "нет такого инструмента"})
 
 

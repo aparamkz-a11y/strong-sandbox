@@ -17,7 +17,8 @@
           {
             "type": "command",
             "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/strong_guard.py\" claim",
-            "timeout": 90
+            "timeout": 90,
+            "onFailure": "block"
           }
         ]
       }
@@ -29,7 +30,8 @@
           {
             "type": "command",
             "command": "python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/strong_guard.py\" pretool",
-            "timeout": 60
+            "timeout": 60,
+            "onFailure": "block"
           }
         ]
       }

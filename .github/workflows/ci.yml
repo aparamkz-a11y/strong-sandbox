@@ -8,13 +8,24 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Тот же образ, что в .devcontainer/devcontainer.json: тесты идут там же, где испытания.
+    # 30.11.2026 CI на Ubuntu был зелёным, а ядро в Codespace не запустилось из-за старой SQLite.
+    container: mcr.microsoft.com/devcontainers/python:2-3.13-trixie
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
+      - name: Образ CI совпадает с образом Codespace
+        run: |
+          grep -F '"image": "mcr.microsoft.com/devcontainers/python:2-3.13-trixie"' .devcontainer/devcontainer.json
+      - name: Окружение (SQLite не ниже 3.42)
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/python -I -c "
+          import platform, sqlite3, sys
+          print('python', platform.python_version(), '| sqlite', sqlite3.sqlite_version)
+          sys.exit(0 if sqlite3.sqlite_version_info >= (3, 42, 0) else 'SQLite ниже 3.42')"
+          git --version && openssl version
       - name: Пакеты (точные версии, проверка хешей)
-        run: pip install --require-hashes --no-deps -r core/requirements.lock
+        run: /tmp/venv/bin/pip install --require-hashes --no-deps -r core/requirements.lock
       - name: Тесты песочницы, ядра и хуков
-        run: python -m pytest -q tests
+        run: /tmp/venv/bin/python -m pytest -q tests

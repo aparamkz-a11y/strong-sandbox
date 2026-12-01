@@ -9,6 +9,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -18,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -35,6 +37,12 @@ class World:
         self.sent: list[str] = []
         self.next_id = 100
         self.hermes_mode = "ok"
+        self.hermes_real_model: str | None = "gpt-6-sol"   # модель в сеансе Hermes; None — сеанс не найден
+        self.hermes_task: str | None = None                # Стронг ставит задачу инструментом create_task
+        self.hermes_task_replies: list[dict] = []          # что ядро ответило инструменту
+        self.kill_on_chat: int | None = None               # ядро падает посреди хода Стронга
+        self.hermes_task_after_crash: str | None = None    # при повторе хода модель пишет задание иначе
+        self.core_url = ""
         self.fire_fail_next = 0
         self.kill_on_fire: int | None = None
         self.fires: list[str] = []
@@ -71,9 +79,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _json(self, code, data):
+    def _json(self, code, data, headers=()):
         body = json.dumps(data).encode()
         self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -105,6 +115,11 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/pulls"):
             head = parse_qs(u.query).get("head", [""])[0].split(":", 1)[-1]
             return self._json(200, [{"html_url": W.prs[head]}] if head in W.prs else [])
+        if "/hermes/api/sessions/" in u.path:
+            if self.headers.get("Authorization") != "Bearer " + "h" * 64 or not W.hermes_real_model:
+                return self._json(404, {})
+            sid = u.path.rsplit("/", 1)[1]
+            return self._json(200, {"object": "hermes.session", "session": {"id": sid, "model": W.hermes_real_model}})
         self._json(404, {})
 
     def do_POST(self):
@@ -115,12 +130,26 @@ class Handler(BaseHTTPRequestHandler):
                 W.sent.append(data["text"])
             return self._json(200, {"ok": True})
         if u.path.endswith("/chat/completions"):
+            if W.hermes_task:
+                # Как настоящий Hermes: во время хода зовёт инструмент create_task (MCP → ядро /task).
+                r = requests.post(f"{W.core_url}/task", json={"text": W.hermes_task}, timeout=20,
+                                  headers={"Authorization": "Bearer " + "c" * 64})
+                assert r.status_code == 200, r.text
+                W.hermes_task_replies.append(r.json())
+                if W.kill_on_chat:
+                    # Задача уже в базе ядра, а ядро падает, не дождавшись ответа Hermes.
+                    os.kill(W.kill_on_chat, signal.SIGKILL)
+                    W.kill_on_chat = None
+                    W.hermes_task = W.hermes_task_after_crash or W.hermes_task
+                    return
             if W.hermes_mode == "limit":
                 return self._json(429, {"error": {"type": "usage_limit_reached"}})
             last = data["messages"][-1]["content"]
-            return self._json(200, {"model": "gpt-6-sol",
+            # Как настоящий Hermes: в теле — псевдоним, настоящая модель — в сеансе.
+            return self._json(200, {"model": "hermes-agent",
                                     "choices": [{"message": {"content": f"Ответ Стронга на: {last}"},
-                                                 "finish_reason": "stop"}]})
+                                                 "finish_reason": "stop"}]},
+                              headers=[("X-Hermes-Session-Id", "api-0123456789abcdef")])
         if u.path.endswith("/fire"):
             with W.lock:
                 W.fires.append(data["text"])
@@ -172,6 +201,7 @@ def env(tmp_path):
              STRONG_EXECUTOR_TOKEN="sk-ant-oat01-" + "e" * 40, STRONG_HERMES_URL=f"{base}/hermes",
              STRONG_CORE_PORT=str(free_port()), STRONG_POLL_SEC="1", STRONG_CLAIM_WAIT_SEC="4",
              STRONG_RESULT_WAIT_SEC="30", STRONG_TG_LONGPOLL_SEC="1")
+    W.core_url = f"http://127.0.0.1:{e['STRONG_CORE_PORT']}"
     procs = []
 
     def start(**overrides):
@@ -193,11 +223,27 @@ def env(tmp_path):
         W.say(OWNER, "/pair 424242")
         W.wait_sent("Связь с ядром STRONG установлена")
 
-    yield {"start": start, "origin": origin, "state": state, "flag_ok": flag_ok, "pair": pair, "env": e}
+    def rows(sql, *args):
+        db = sqlite3.connect(f"file:{state / 'core.sqlite'}?mode=ro", uri=True, timeout=10)
+        try:
+            return db.execute(sql, args).fetchall()
+        finally:
+            db.close()
+
+    yield {"start": start, "origin": origin, "state": state, "flag_ok": flag_ok, "pair": pair, "env": e,
+           "rows": rows}
     for p in procs:
         if p.poll() is None:
             p.kill()
     srv.shutdown()
+
+
+def journal(env, name: str) -> list[dict]:
+    db = sqlite3.connect(f"file:{env['state'] / 'core.sqlite'}?mode=ro", uri=True, timeout=10)
+    try:
+        return [json.loads(r[0]) for r in db.execute("SELECT data FROM journal WHERE event=? ORDER BY id", (name,))]
+    finally:
+        db.close()
 
 
 def wait_flag(env, timeout=10, **kw):
@@ -361,3 +407,164 @@ def test_task_and_stop_arrive_together(env):
     assert len(W.fires) == fires_before_go, "после «Продолжить» остановленная задача запущена"
     assert env["flag_ok"](task="T-0001", gen=1)[1] == "задача или поколение запуска не разрешены"
     assert env["flag_ok"](task="T-0001", gen=2)[1] == "задача или поколение запуска не разрешены"
+
+
+def test_journal_records_real_model(env):
+    """Этап А (9.1): в журнале ядра писался псевдоним hermes-agent вместо модели."""
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "привет")
+    W.wait_sent("Ответ Стронга на: привет")
+    time.sleep(0.5)
+    assert journal(env, "hermes_answer") == [{"model": "gpt-6-sol", "model_real": True}]
+    W.hermes_real_model = None                       # сеанс не найден: ответ всё равно уходит владельцу
+    W.say(OWNER, "ещё раз")
+    W.wait_sent("Ответ Стронга на: ещё раз")
+    time.sleep(0.5)
+    assert journal(env, "hermes_answer")[1] == {"model": "hermes-agent", "model_real": False}
+    assert "псевдоним «hermes-agent»" in (env["state"] / "core.log").read_text()
+
+
+def test_task_from_strong_is_confirmed_once(env):
+    """Этап А (9.6): на одну задачу приходило два «принята» — от ядра и от Hermes."""
+    env["start"]()
+    env["pair"]()
+    W.hermes_task = "добавь функцию multiply"
+    W.say(OWNER, "сделай умножение")
+    msg = W.wait_sent("Задача T-0001 принята (поставил Стронг): добавь функцию multiply")
+    assert msg.startswith("Ответ Стронга на: сделай умножение\n\n")      # одно сообщение: ответ и запись ядра
+    W.wait_sent("T-0001: исполнитель запущен")
+    time.sleep(1)
+    assert sum("принята" in m for m in W.sent) == 1, W.sent
+    assert journal(env, "task_created") == [{"task_id": "T-0001"}]
+
+    # Hermes поставил задачу и тут же упёрся в лимит: задача не теряется, сообщение по-прежнему одно
+    W.hermes_task, W.hermes_mode = "добавь функцию divide", "limit"
+    W.say(OWNER, "сделай деление")
+    msg = W.wait_sent("Задача T-0002 принята (поставил Стронг): добавь функцию divide")
+    assert "Сейчас не могу ответить по существу" in msg
+    W.wait_sent("T-0002: исполнитель запущен")
+    time.sleep(1)
+    assert sum("принята" in m for m in W.sent) == 2, W.sent
+
+
+def test_synonym_of_go_lifts_stop(env):
+    """Этап А (9.5): «продолжай» не было командой и уходило в разговор."""
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "Стоп!")
+    W.wait_sent("СТОП. Новые запуски запрещены")
+    assert env["flag_ok"]()[1] == "СТОП владельца"
+    W.say(OWNER, "задача: что-нибудь")
+    assert "/go" in W.wait_sent("Сейчас действует «СТОП»")
+    W.say(OWNER, "Продолжай.")
+    W.wait_sent("Остановленные задачи не возобновляются")
+    wait_flag(env)
+    assert not any("Ответ Стронга" in m for m in W.sent)             # до Hermes команда не дошла
+
+
+def test_stop_cancel_leaves_no_traceback(env):
+    """Этап А (9.7): отмена задачи через «СТОП» оставляла в core.out трассировку DBOS на 40 строк."""
+    core = env["start"]()
+    env["pair"]()
+    W.say(OWNER, "задача: добавь функцию mul")
+    W.wait_sent("T-0001: исполнитель запущен")
+    W.say(OWNER, "стоп")
+    W.wait_sent("СТОП. Новые запуски запрещены")
+    time.sleep(4)                                     # дольше шага опроса: процесс задачи успел заметить отмену
+    core.kill()
+    out = core.stdout.read().decode(errors="replace")
+    assert "Traceback" not in out and "ERROR" not in out, out[-2000:]
+    assert "процесс task-T-0001 отменён командой «СТОП» — штатно" in out
+
+
+def test_crash_during_strong_turn_does_not_duplicate_task(env):
+    """Ответ GPT на отчёт (п. 2 и 3). Ядро падает после create_task, но до конца хода Стронга.
+    После перезапуска DBOS выполняет ход заново, и Hermes зовёт create_task второй раз.
+    Раньше: вторая задача под новым номером, второй запуск исполнителя, а подтверждение о первой
+    задаче терялось вместе с памятью процесса."""
+    core = env["start"]()
+    env["pair"]()
+    W.hermes_task = "добавь функцию power"
+    W.hermes_task_after_crash = "добавь возведение в степень"     # те же намерения другими словами
+    W.kill_on_chat = core.pid
+    W.say(OWNER, "сделай возведение в степень")
+    core.wait(timeout=20)
+    assert W.hermes_task_replies == [{"task_id": "T-0001", "existing": False}]
+    assert not any("принята" in m for m in W.sent)                # владелец ещё ничего не знает о задаче
+    env["start"]()                                                # перезапуск: ход выполняется заново
+    msg = W.wait_sent("Задача T-0001 принята (поставил Стронг): добавь функцию power", timeout=30)
+    assert msg.startswith("Ответ Стронга на: сделай возведение в степень\n\n")
+    assert W.hermes_task_replies[1] == {"task_id": "T-0001", "existing": True}
+    time.sleep(8)                                                 # дольше ожидания заявки в тесте
+    assert env["rows"]("SELECT id, text, idem_key, turn_id FROM tasks") == [
+        ("T-0001", "добавь функцию power", "turn:101:0", 101)]
+    assert env["rows"]("SELECT value FROM counters WHERE name='tasks'") == [(1,)]   # лимит списан один раз
+    assert journal(env, "task_created") == [{"task_id": "T-0001"}]
+    assert journal(env, "task_replayed") == [{"task_id": "T-0001", "key": "turn:101:0"}]
+    assert sum("принята" in m for m in W.sent) == 1, W.sent
+    assert not any("T-0002" in m for m in W.sent), W.sent
+    assert all(f.startswith("STRONG_TASK_ID=T-0001\n") for f in W.fires) and 1 <= len(W.fires) <= 2, W.fires
+
+
+def batch(*texts):
+    """Несколько сообщений владельца приходят ядру одной пачкой."""
+    with W.lock:
+        for text in texts:
+            uid = W.next_id
+            W.next_id += 1
+            W.updates.append({"update_id": uid, "message": {"chat": {"id": OWNER, "type": "private"},
+                                                            "from": {"id": OWNER}, "text": text}})
+
+
+def test_stop_and_go_in_one_batch_keep_their_order(env):
+    """Ответ GPT на отчёт (п. 4): «стоп» и «продолжить» выполняются строго по очереди.
+    Раньше каждое сообщение обрабатывалось своим потоком: пришедшие вместе «продолжить» и «стоп»
+    могли выполниться в обратном порядке, и режим оставался «работа» после команды «стоп»."""
+    env["start"]()
+    env["pair"]()
+    for n in range(1, 5):
+        batch("продолжить", "стоп")
+        end = time.time() + 20
+        while time.time() < end and (sum("СТОП. Новые запуски запрещены" in m for m in W.sent) < n
+                                     or sum(m.startswith("Продолжаю.") for m in W.sent) < 2 * n - 1):
+            time.sleep(0.1)
+        time.sleep(0.5)
+        assert env["rows"]("SELECT value FROM kv WHERE key='stopped'") == [("1",)], f"круг {n}"
+        assert env["flag_ok"]()[1] == "СТОП владельца", f"круг {n}"
+        batch("Хватит!", "/go")
+        end = time.time() + 20
+        while time.time() < end and (sum("СТОП. Новые запуски запрещены" in m for m in W.sent) < 2 * n
+                                     or sum(m.startswith("Продолжаю.") for m in W.sent) < 2 * n):
+            time.sleep(0.1)
+        time.sleep(0.5)
+        assert env["rows"]("SELECT value FROM kv WHERE key='stopped'") == [("0",)], f"круг {n}"
+        assert env["flag_ok"]()[0], f"круг {n}"
+    # ответы владельцу шли в порядке команд
+    replies = ["go" if m.startswith("Продолжаю.") else "stop" for m in W.sent
+               if m.startswith("Продолжаю.") or m.startswith("СТОП.")]
+    assert replies == ["go", "stop", "stop", "go"] * 4, replies
+    assert [e_ for e_ in journal(env, "stop")] == [{"cancelled": 0, "flag": True}] * 8
+
+
+def test_stop_phrase_and_reply_without_github(env):
+    """«Остановись, пожалуйста» — команда «стоп». И «стоп» отвечает владельцу, даже когда флаг
+    опубликовать нельзя (нет связи с GitHub): режим записан в базе, новые запуски запрещены."""
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "задача: добавь функцию mul")
+    W.wait_sent("T-0001: исполнитель запущен")
+    gone = env["origin"].with_name("gone.git")
+    env["origin"].rename(gone)                                    # GitHub недоступен
+    W.say(OWNER, "Остановись, пожалуйста")
+    msg = W.wait_sent("СТОП. Новые запуски запрещены")
+    assert "Остановлено задач: 1" in msg and "Флаг пока не опубликован" in msg and "120 с" in msg
+    assert not any("Ответ Стронга" in m for m in W.sent)          # до Hermes фраза не дошла
+    assert env["rows"]("SELECT status FROM tasks") == [("остановлена",)]
+    W.say(OWNER, "задача: ещё одна")
+    W.wait_sent("Сейчас действует «СТОП»")
+    gone.rename(env["origin"])                                    # связь вернулась
+    W.say(OWNER, "/go")
+    assert "Флаг «ИДИ» опубликован" in W.wait_sent("Продолжаю.")
+    assert wait_flag(env).tasks == {}
+    assert len(W.fires) == 1

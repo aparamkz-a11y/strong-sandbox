@@ -22,7 +22,153 @@ def test_route():
     assert app.route("/task add mul") == ("task", "add mul")
     assert app.route("/pair 123456") == ("pair", "123456")
     assert app.route("Привет, как дела?") == ("chat", "Привет, как дела?")
-    assert app.route("остановись, пожалуйста")[0] == "chat"   # только точные команды
+    assert app.route("остановись на минуту, пожалуйста")[0] == "chat"   # только точные команды
+
+
+def test_route_synonyms_and_punctuation():
+    """Этап А: «продолжай» ушло в разговор, и Стронг ответил «может только владелец»."""
+    for text in ("/go", "go", "продолжить", "Продолжай", "продолжаем", "/continue", "/go@StrongBBbot",
+                 "Продолжай.", "продолжить!"):
+        assert app.route(text) == ("go", ""), text
+    for text in ("стоп", "СТОП!", "Стоп.", "/stop", "stop", "/stop@StrongBBbot"):
+        assert app.route(text) == ("stop", ""), text
+    assert app.route("Статус.") == ("status", "")
+    # фразы целиком командами не становятся
+    for text in ("продолжай работу над задачей", "не продолжай", "го", "стоп-кран", "go on",
+                 "/task.", "задача: продолжай"):
+        assert app.route(text)[0] not in ("go", "stop", "status"), text
+    assert app.route("задача: продолжай") == ("task", "продолжай")
+
+
+def test_route_stop_phrases():
+    """Ответ GPT на отчёт (п. 4): точные команды остановки, которыми владелец скажет «стоп» по-человечески."""
+    for text in ("остановись", "Остановись!", "хватит", "Хватит.", "отмена", "Отмена!", "остановить всё",
+                 "Остановить все", "остановись, пожалуйста", "Остановись пожалуйста.", "ОСТАНОВИСЬ,  ПОЖАЛУЙСТА!"):
+        assert app.route(text) == ("stop", ""), text
+    # только сообщение целиком: длиннее — уже разговор
+    for text in ("остановись на минуту", "хватит на сегодня", "отмена задачи T-0001", "остановить всё потом",
+                 "не останавливайся", "пожалуйста", "остановись, пожалуйста, и расскажи статус", "хватит?"):
+        assert app.route(text)[0] == "chat", text
+    # список продолжения не расширялся, и запятая к нему не относится
+    assert app.GO_WORDS == {"/go", "go", "/продолжить", "продолжить", "продолжай", "продолжаем",
+                            "/continue", "continue"}
+    for text in ("продолжай, пожалуйста", "продолжай,", "давай", "поехали", "возобнови"):
+        assert app.route(text)[0] == "chat", text
+
+
+def test_accepted_note():
+    assert app.accepted_note(None) == "" and app.accepted_note([]) == ""
+    assert app.accepted_note([["T-0001", "добавь mul"]]) == "Задача T-0001 принята (поставил Стронг): добавь mul"
+
+
+def test_turn_key_is_stable_across_reruns_of_the_same_turn():
+    """Ключ идемпотентности формирует ядро: ход (update_id) и номер вызова create_task в нём."""
+    assert app.turn_key() == (None, None)                      # хода нет — задача без ключа
+    app.turn_open(501)
+    assert app.turn_key() == ("turn:501:0", 501) and app.turn_key() == ("turn:501:1", 501)
+    app.turn_close()
+    assert app.turn_key() == (None, None)
+    app.turn_open(501)                                         # ядро упало, тот же ход выполняется заново
+    assert app.turn_key() == ("turn:501:0", 501)               # ключи те же → те же задачи
+    app.turn_close()
+    app.turn_open(502)
+    assert app.turn_key() == ("turn:502:0", 502)
+    app.turn_close()
+
+
+def test_create_task_is_idempotent_by_key(tmp_path):
+    """Ответ GPT на отчёт (п. 2): повтор возвращает прежний номер без новой задачи и без списания лимита."""
+    s = Store(tmp_path / "db.sqlite")
+    assert s.create_task_limited("добавь mul", 6, key="turn:501:0", turn_id=501) == ("T-0001", "")
+    # шаг Hermes выполняется заново: тот же ключ, текст модель написала другими словами
+    assert s.create_task_limited("добавь умножение", 6, key="turn:501:0", turn_id=501) == ("T-0001", "existing")
+    assert s.used("tasks") == 1 and len(s.tasks()) == 1
+    assert s.task("T-0001")["text"] == "добавь mul"            # прежняя задача не переписана
+    # тот же текст в том же ходе под другим номером вызова — тоже повтор
+    assert s.create_task_limited("добавь mul", 6, key="turn:501:1", turn_id=501) == ("T-0001", "existing")
+    # другой ход или другая задача того же хода — новые задачи
+    assert s.create_task_limited("добавь div", 6, key="turn:501:1", turn_id=501) == ("T-0002", "")
+    assert s.create_task_limited("добавь mul", 6, key="turn:502:0", turn_id=502) == ("T-0003", "")
+    assert s.create_task_limited("добавь mul", 6, key="upd:503") == ("T-0004", "")      # команда владельца
+    assert s.create_task_limited("добавь mul", 6, key="upd:503") == ("T-0004", "existing")
+    assert s.create_task_limited("добавь mul", 6) == ("T-0005", "")                      # без ключа — как раньше
+    assert s.create_task_limited("добавь mul", 6) == ("T-0006", "")
+    assert s.used("tasks") == 6
+    # лимит исчерпан и действует «СТОП»: повтор всё равно возвращает прежний номер
+    assert s.create_task_limited("ещё одна", 6, key="upd:504") == (None, "limit")
+    s.stop_all()
+    assert s.create_task_limited("добавь mul", 6, key="turn:501:0", turn_id=501) == ("T-0001", "existing")
+    assert s.create_task_limited("новая", 6, key="upd:505") == (None, "stopped")
+    assert s.used("tasks") == 6
+
+
+def test_idempotent_create_is_atomic(tmp_path):
+    db = tmp_path / "db.sqlite"
+    stores = [Store(db) for _ in range(4)]
+    out = _parallel(20, lambda i: stores[i % 4].create_task_limited("x", 6, key="turn:7:0", turn_id=7))
+    assert {tid for tid, _ in out} == {"T-0001"}
+    assert sorted(why for _, why in out) == [""] + ["existing"] * 19
+    assert stores[0].used("tasks") == 1
+
+
+def test_turn_tasks_survive_restart(tmp_path):
+    """Ответ GPT на отчёт (п. 3): связь «задача ↔ ход» лежит в базе, перезапуск ядра её не теряет."""
+    db = tmp_path / "db.sqlite"
+    s = Store(db)
+    s.create_task_limited("a" * 500, 6, key="turn:501:0", turn_id=501)
+    s.create_task_limited("b", 6, key="turn:501:1", turn_id=501)
+    s.create_task_limited("c", 6, key="turn:502:0", turn_id=502)
+    s.create_task_limited("d", 6, key="upd:503")
+    s.conn.close()
+    again = Store(db)                                          # «перезапуск»: новое соединение, память пуста
+    assert again.turn_tasks(501) == [["T-0001", "a" * 200], ["T-0002", "b"]]
+    assert again.turn_tasks(502) == [["T-0003", "c"]] and again.turn_tasks(999) == []
+
+
+def test_old_database_gets_new_columns(tmp_path):
+    """База, созданная до этого патча (в таблице задач нет ключа и хода), открывается без потерь."""
+    import sqlite3
+    db = tmp_path / "db.sqlite"
+    c = sqlite3.connect(db)
+    c.executescript("""
+        CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE tasks (
+            id TEXT PRIMARY KEY, text TEXT NOT NULL, status TEXT NOT NULL, gen INTEGER NOT NULL DEFAULT 0,
+            session_url TEXT, pr_url TEXT, report TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        INSERT INTO kv VALUES ('task_seq', '3');
+        INSERT INTO tasks(id,text,status,created_at,updated_at) VALUES ('T-0003','старая','сдана на проверку',1,1);
+    """)
+    c.commit()
+    c.close()
+    s = Store(db)
+    Store(db)                                                  # повторное открытие ничего не ломает
+    assert s.task("T-0003")["text"] == "старая" and s.task("T-0003")["idem_key"] is None
+    assert s.create_task_limited("новая", 6, key="upd:1") == ("T-0004", "")
+    assert s.create_task_limited("новая", 6, key="upd:1") == ("T-0004", "existing")
+
+
+def test_cancel_noise_filter():
+    """«СТОП» отменяет процесс задачи: вместо трассировки DBOS — одна строка INFO."""
+    import logging
+
+    class DBOSAwaitedWorkflowCancelledError(Exception):
+        def __init__(self, workflow_id):
+            self.workflow_id = workflow_id
+
+    def record(exc):
+        try:
+            raise exc
+        except Exception:
+            return logging.LogRecord("dbos", logging.ERROR, __file__, 1, "Exception encountered in background workflow:",
+                                     (), sys.exc_info())
+
+    f = app.CancelNoiseFilter()
+    r = record(DBOSAwaitedWorkflowCancelledError("task-T-0001"))
+    assert f.filter(r) and r.levelno == logging.INFO and r.exc_info is None
+    assert "task-T-0001" in r.getMessage() and "штатно" in r.getMessage()
+    for other in (DBOSAwaitedWorkflowCancelledError("upd-17"), RuntimeError("boom")):
+        r = record(other)                                       # чужие ошибки остаются ошибками
+        assert f.filter(r) and r.levelno == logging.ERROR and r.exc_info is not None
 
 
 def test_task_payload_contains_id_and_generation():
@@ -240,17 +386,30 @@ def test_fire_classification():
 
 class _FakeHermes(BaseHTTPRequestHandler):
     reply = {}
+    session_id = ""            # заголовок X-Hermes-Session-Id в ответе
+    sessions = {}              # путь → (код, тело)
+    seen = []
 
     def log_message(self, *a):
         pass
 
-    def do_POST(self):
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        body = json.dumps(_FakeHermes.reply).encode()
-        self.send_response(200)
+    def _send(self, code, body: bytes, headers=()):
+        self.send_response(code)
+        for k, v in headers:
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        extra = [("X-Hermes-Session-Id", _FakeHermes.session_id)] if _FakeHermes.session_id else []
+        self._send(200, json.dumps(_FakeHermes.reply).encode(), extra)
+
+    def do_GET(self):
+        _FakeHermes.seen.append((self.path, self.headers.get("Authorization")))
+        code, body = _FakeHermes.sessions.get(self.path, (404, b"{}"))
+        self._send(code, body)
 
 
 def test_hermes_error_inside_200_is_not_forwarded():
@@ -260,7 +419,7 @@ def test_hermes_error_inside_200_is_not_forwarded():
     h = clients.Hermes(f"http://127.0.0.1:{srv.server_address[1]}", "k")
     try:
         _FakeHermes.reply = {"model": "hermes-agent", "choices": [{"message": {"content": "Привет"}, "finish_reason": "stop"}]}
-        assert h.chat([{"role": "user", "content": "x"}]) == ("Привет", "hermes-agent")
+        assert h.chat([{"role": "user", "content": "x"}]) == ("Привет", "hermes-agent", False)
         _FakeHermes.reply = {"choices": [{"message": {"content": "API call failed after 3 retries: HTTP 429 usage_limit_reached"},
                                           "finish_reason": "error"}], "hermes": {"failed": True, "error": "usage_limit_reached"}}
         with pytest.raises(clients.HermesUnavailable) as e:
@@ -272,4 +431,40 @@ def test_hermes_error_inside_200_is_not_forwarded():
             h.chat([{"role": "user", "content": "x"}])
         assert e.value.reason == "модель не ответила"
     finally:
+        srv.shutdown()
+
+
+def test_hermes_real_model_from_session():
+    """Этап А: в журнале ядра вместо модели писался псевдоним hermes-agent.
+    Настоящая модель — в сеансе Hermes: заголовок X-Hermes-Session-Id → GET /api/sessions/{id}."""
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHermes)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    h = clients.Hermes(f"http://127.0.0.1:{srv.server_address[1]}", "k" * 16)
+    ask = [{"role": "user", "content": "x"}]
+    ok = json.dumps({"object": "hermes.session", "session": {"id": "api-0123456789abcdef", "model": "gpt-6-sol"}})
+    try:
+        _FakeHermes.reply = {"model": "hermes-agent",
+                             "choices": [{"message": {"content": "Привет"}, "finish_reason": "stop"}]}
+        _FakeHermes.session_id = "api-0123456789abcdef"
+        _FakeHermes.sessions = {"/api/sessions/api-0123456789abcdef": (200, ok.encode())}
+        _FakeHermes.seen = []
+        assert h.chat(ask) == ("Привет", "gpt-6-sol", True)
+        assert _FakeHermes.seen == [("/api/sessions/api-0123456789abcdef", "Bearer " + "k" * 16)]
+        # справочный запрос не удался — ответ владельцу не теряется, модель помечена как псевдоним
+        for broken in ((404, b"{}"), (200, b"not json"), (200, b'{"session": {"model": null}}'),
+                       (200, b'{"session": "x"}'), (500, b"{}")):
+            _FakeHermes.sessions = {"/api/sessions/api-0123456789abcdef": broken}
+            assert h.chat(ask) == ("Привет", "hermes-agent", False), broken
+        # номер сеанса с путём или мусором в адрес не подставляется
+        for bad in ("../../etc/passwd", "a/b", "x" * 200, "..", "a b"):
+            _FakeHermes.session_id, _FakeHermes.seen = bad, []
+            assert h.chat(ask) == ("Привет", "hermes-agent", False)
+            assert _FakeHermes.seen == [], bad
+        # тело ответа — не JSON: это «Hermes недоступен», а не падение шага
+        _FakeHermes.session_id, _FakeHermes.reply = "", ["не", "объект"]
+        import pytest
+        with pytest.raises(clients.HermesUnavailable):
+            h.chat(ask)
+    finally:
+        _FakeHermes.session_id, _FakeHermes.sessions = "", {}
         srv.shutdown()

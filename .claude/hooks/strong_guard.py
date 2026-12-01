@@ -9,11 +9,20 @@
   pretool — PreToolUse: перед каждым действием проверяет подписанный флаг «СТОП/ИДИ» и что в нём
             по-прежнему разрешена именно задача и поколение этого сеанса. Сеанс без задачи STRONG
             блокируется. После «СТОП» → «Продолжить» старые сеансы не оживают: их задач во флаге нет.
+            Удачная проверка помнится CHECK_EVERY секунд только для чтения и правки файлов
+            в песочнице (список LOCAL_TOOLS). Перед любой командой терминала и перед любым другим
+            инструментом (сеть, MCP, подагенты, всё незнакомое) флаг читается заново.
 
-Правило: любая неясность (нет флага, подпись неверна, флаг устарел, нет связи дольше срока
-разрешения) — действие блокируется. Хук — первая линия обороны, не абсолютная гарантия:
-сеанс с терминалом теоретически может испортить свою копию хука. Гарантию дают защита main
-и отсутствие у исполнителей ключей со слиянием.
+Правило: любая неясность (нет флага, подпись неверна, флаг устарел, нет связи с репозиторием,
+хук не уложился во время или упал) — действие блокируется. Запаса «связи нет, но недавно было
+можно» нет. Claude Code при сбое хука по умолчанию действие РАЗРЕШАЕТ (код выхода не 0 и не 2,
+истёкшее время), поэтому хук сам ловит любую свою ошибку и выходит с кодом 2, а в
+.claude/settings.json стоит "onFailure": "block".
+
+Чего хук не может: остановить команду, которая уже выполняется (он срабатывает только перед
+действием). Хук — первая линия обороны, не абсолютная гарантия: сеанс с терминалом теоретически
+может испортить свою копию хука. Гарантию дают защита main и отсутствие у исполнителей ключей
+со слиянием.
 """
 from __future__ import annotations
 
@@ -21,13 +30,23 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
 HEADER = "STRONG-FLAG v2"
-CHECK_EVERY = 30      # не чаще раза в 30 секунд ходить в git, пока разрешение действует
+CHECK_EVERY = 5       # удачная проверка помнится 5 секунд (было 30: задача из 8 шагов за 27 с проходила мимо)
+# Действия только с файлами внутри песочницы. Всё, чего в списке нет, — со свежей проверкой флага:
+# список разрешённого конечен, а список опасного пополнялся бы вечно.
+LOCAL_TOOLS = frozenset({"Read", "Glob", "Grep", "LS", "Edit", "MultiEdit", "Write", "NotebookEdit",
+                         "NotebookRead", "TodoWrite", "TodoRead"})
+FETCH_TRIES = 2       # одна повторная попытка: секундный сбой сети не должен обрывать задачу
+FETCH_TIMEOUT = 12
+# Свой срок хука меньше срока из .claude/settings.json (60 и 90 с): выйти с кодом 2 раньше,
+# чем Claude Code прервёт хук по времени.
+BUDGET = {"pretool": 45, "claim": 75, "session": 20}
 CLOCK_SKEW = 60
 FLAG_REF = "refs/heads/strong-flag"
 TASK_RE = re.compile(r"STRONG_TASK_ID=([A-Za-z0-9][A-Za-z0-9-]{2,39})")
@@ -36,7 +55,11 @@ EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
 
 
 def git(*args: str, timeout: int = 20) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
+    """Зависшая команда git — это отказ (код 124), а не исключение."""
+    try:
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(["git", *args], 124, "", "git не ответил вовремя")
 
 
 def repo_name() -> str:
@@ -134,8 +157,13 @@ def fetch_flag(state: dict) -> tuple[str | None, str | None, str]:
     refspecs = [f"+{FLAG_REF}:refs/strong/flag"]
     if not state.get("pubkey"):
         refspecs.append("+refs/heads/main:refs/strong/main")
-    r = git("fetch", "-q", "--no-tags", "origin", *refspecs)
-    if r.returncode != 0:
+    for attempt in range(FETCH_TRIES):
+        r = git("fetch", "-q", "--no-tags", "origin", *refspecs, timeout=FETCH_TIMEOUT)
+        if r.returncode == 0:
+            break
+        if attempt + 1 < FETCH_TRIES:
+            time.sleep(1)
+    else:
         return None, None, "нет связи с репозиторием или нет ветки флага"
     pubkey = state.get("pubkey")
     if not pubkey:
@@ -150,23 +178,30 @@ def fetch_flag(state: dict) -> tuple[str | None, str | None, str]:
     return f.stdout, pubkey, ""
 
 
-def guard(now: int | None = None, task: str | None = None, gen: int | None = None) -> tuple[bool, str]:
-    """Проверка флага для задачи этого сеанса (task/gen берутся из заявки, если не заданы)."""
+def needs_fresh_check(data: dict) -> bool:
+    """Действие, перед которым флаг читается заново, без памяти о прошлой проверке.
+    Это всё, кроме чтения и правки файлов песочницы: любая команда терминала, сеть, MCP,
+    подагенты, незнакомый инструмент, вызов без имени инструмента."""
+    return str(data.get("tool_name") or "") not in LOCAL_TOOLS
+
+
+def guard(now: int | None = None, task: str | None = None, gen: int | None = None,
+          fresh: bool = False) -> tuple[bool, str]:
+    """Проверка флага для задачи этого сеанса (task/gen берутся из заявки, если не заданы).
+    fresh=True — не верить недавней проверке, прочитать флаг заново."""
     now = int(time.time()) if now is None else now
     state = load_state()
     if task is None:
         task, gen = state.get("task"), state.get("gen")
     if not task:
         return False, "сеанс без задачи STRONG"
-    if (state.get("ok") and state.get("ok_for") == [task, gen]
+    if (not fresh and state.get("ok") and state.get("ok_for") == [task, gen]
             and now - state.get("checked_at", 0) < CHECK_EVERY and now < state.get("exp", 0)):
         return True, "ИДИ (недавно проверено)"
     text, pubkey, err = fetch_flag(state)
     if err:
-        if state.get("ok") and state.get("ok_for") == [task, gen] and now < state.get("exp", 0):
-            save_state(state)
-            return True, f"ИДИ до {state['exp']} (связи нет: {err})"
-        state.update(ok=False, checked_at=now)
+        # Нет связи — запрет. Прошлое разрешение не продлевается: «СТОП» мог прийти только что.
+        state.update(ok=False, checked_at=now, reason=err)
         save_state(state)
         return False, err
     ok, reason, seq, exp = check_flag_text(text, pubkey, repo_name(), now, int(state.get("max_seq", 0)),
@@ -189,11 +224,14 @@ def block(message: str) -> None:
 
 def mode_pretool() -> None:
     try:
-        json.load(sys.stdin)
+        data = json.load(sys.stdin)
     except Exception:
-        pass
-    ok, reason = guard()
-    log(f"pretool: {reason}")
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    fresh = needs_fresh_check(data)
+    ok, reason = guard(fresh=fresh)
+    log(f"pretool{' (заново)' if fresh else ''}: {reason}")
     if not ok:
         block(f"STRONG: действие запрещено ({reason}). Ничего не меняй, не коммить и не пушь. "
               f"Заверши работу и сообщи: «Остановлено флагом STRONG: {reason}».")
@@ -212,7 +250,7 @@ def mode_claim() -> None:
     if not g:
         block(f"STRONG: в задании {task} нет поколения запуска.")
     gen = int(g.group(1))
-    ok, reason = guard(task=task, gen=gen)
+    ok, reason = guard(task=task, gen=gen, fresh=True)
     if not ok:
         block(f"STRONG: задача {task} (поколение {gen}) не начата ({reason}).")
     session = str(data.get("session_id") or "unknown")[:80]
@@ -245,7 +283,26 @@ def mode_session() -> None:
     sys.exit(0)
 
 
-if __name__ == "__main__":
+def _out_of_time(signum, frame):
+    raise TimeoutError("хук не уложился во время")
+
+
+def main() -> None:
+    """Любой сбой самого хука — запрет (код 2). Код 1 и истёкшее время Claude Code запретом не считает."""
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    {"pretool": mode_pretool, "claim": mode_claim, "session": mode_session}.get(
-        mode, lambda: block("STRONG: неизвестный режим хука"))()
+    try:
+        if hasattr(signal, "SIGALRM"):
+            signal.signal(signal.SIGALRM, _out_of_time)
+            signal.alarm(BUDGET.get(mode, 20))
+        {"pretool": mode_pretool, "claim": mode_claim, "session": mode_session}.get(
+            mode, lambda: block("STRONG: неизвестный режим хука"))()
+    except SystemExit:
+        raise
+    except BaseException as e:   # включая TimeoutError от будильника и KeyboardInterrupt
+        block(f"STRONG: действие запрещено (сбой проверки флага: {type(e).__name__}). "
+              "Ничего не меняй, не коммить и не пушь. Заверши работу и сообщи: "
+              "«Остановлено флагом STRONG: сбой проверки».")
+
+
+if __name__ == "__main__":
+    main()

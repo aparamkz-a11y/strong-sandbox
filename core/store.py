@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS history (
     model TEXT, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (
     id TEXT PRIMARY KEY, text TEXT NOT NULL, status TEXT NOT NULL, gen INTEGER NOT NULL DEFAULT 0,
-    session_url TEXT, pr_url TEXT, report TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    session_url TEXT, pr_url TEXT, report TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    idem_key TEXT, turn_id INTEGER);
 CREATE TABLE IF NOT EXISTS fire_log (
     task_id TEXT NOT NULL, gen INTEGER NOT NULL, state TEXT NOT NULL, kind TEXT, detail TEXT,
     session_url TEXT, status INTEGER, ts INTEGER NOT NULL, PRIMARY KEY (task_id, gen));
@@ -50,6 +51,19 @@ class Store:
         self.conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None, timeout=30)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """База, созданная до ключа идемпотентности: добавить столбцы. Индекс — после столбцов.
+        idem_key — ключ повтора (его формирует ядро), turn_id — ход разговора (update_id),
+        в который Стронг поставил задачу. У задач без ключа idem_key пуст (NULL не мешает UNIQUE)."""
+        with self.tx() as c:
+            have = {r[1] for r in c.execute("PRAGMA table_info(tasks)")}
+            for col, kind in (("idem_key", "TEXT"), ("turn_id", "INTEGER")):
+                if col not in have:
+                    c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {kind}")
+            c.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem_key ON tasks(idem_key)")
+            c.execute("CREATE INDEX IF NOT EXISTS tasks_turn_id ON tasks(turn_id)")
 
     def _x(self, sql: str, args: tuple = ()):
         with _lock:
@@ -162,11 +176,22 @@ class Store:
         row = c.execute("SELECT value FROM kv WHERE key='stopped'").fetchone()
         return bool(row) and row[0] == "1"
 
-    def create_task_limited(self, text: str, limit: int) -> tuple[str | None, str]:
-        """Проверка «СТОП», суточного лимита и создание задачи — одной транзакцией.
-        Возвращает (номер, "") или (None, причина)."""
+    def create_task_limited(self, text: str, limit: int, key: str | None = None,
+                            turn_id: int | None = None) -> tuple[str | None, str]:
+        """Проверка повтора, «СТОП», суточного лимита и создание задачи — одной транзакцией.
+        Возвращает (номер, ""), (номер, "existing") или (None, причина).
+
+        Повтор — это вызов с уже записанным ключом key либо с тем же текстом в том же ходе
+        разговора turn_id. Повтор возвращает прежний номер: второй задачи нет, лимит не тратится,
+        «СТОП» не мешает (новой задачи не появляется)."""
         now = int(time.time())
         with self.tx() as c:
+            row = c.execute("SELECT id FROM tasks WHERE idem_key=?", (key,)).fetchone() if key else None
+            if not row and turn_id is not None:
+                row = c.execute("SELECT id FROM tasks WHERE turn_id=? AND text=? ORDER BY rowid LIMIT 1",
+                                (turn_id, text)).fetchone()
+            if row:
+                return row[0], "existing"
             if self._stopped(c):
                 return None, "stopped"
             if not self._take(c, "tasks", limit):
@@ -176,9 +201,15 @@ class Store:
             c.execute("INSERT INTO kv(key,value) VALUES('task_seq',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                       (str(seq),))
             task_id = f"T-{seq:04d}"
-            c.execute("INSERT INTO tasks(id,text,status,created_at,updated_at) VALUES(?,?,?,?,?)",
-                      (task_id, text, "создана", now, now))
+            c.execute("INSERT INTO tasks(id,text,status,created_at,updated_at,idem_key,turn_id) "
+                      "VALUES(?,?,?,?,?,?,?)", (task_id, text, "создана", now, now, key, turn_id))
             return task_id, ""
+
+    def turn_tasks(self, turn_id: int) -> list[list[str]]:
+        """Задачи, поставленные Стронгом за ход разговора turn_id: [[номер, начало текста], …].
+        Связь «задача ↔ ход» лежит в базе, поэтому перезапуск ядра её не теряет."""
+        rows = self._x("SELECT id, text FROM tasks WHERE turn_id=? ORDER BY rowid", (turn_id,)).fetchall()
+        return [[tid, text[:200]] for tid, text in rows]
 
     def update_task(self, task_id: str, **fields) -> None:
         if not fields:
