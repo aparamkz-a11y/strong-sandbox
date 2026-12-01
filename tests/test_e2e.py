@@ -572,9 +572,7 @@ def test_stop_and_go_in_one_batch_keep_their_order(env):
     assert env["rows"]("SELECT count(*), sum(applied) FROM mode_log") == [(16, 16)]
 
 
-def wait_flag_state(env, reason, timeout=50):
-    """Флаг по фактическому режиму — сразу после команды, а если публикация не удалась — не позже
-    очередного пульса flag_loop (45 с)."""
+def wait_flag_state(env, reason, timeout=10):
     end = time.time() + timeout
     while time.time() < end:
         if env["flag_ok"]()[1] == reason:
@@ -602,10 +600,44 @@ def test_stop_is_not_held_by_hanging_github_and_telegram(env):
     W.say(OWNER, "задача: что-нибудь")                    # новые задачи запрещены сразу, не через минуту
     W.wait_sent("Сейчас действует «СТОП»", timeout=10)
     # ответы приходят, когда сеть отпускает, и говорят правду о режиме и флаге
-    assert "Флаг пока не опубликован" in W.wait_sent("СТОП. Новые запуски запрещены", timeout=60)
-    W.wait_sent("«Продолжить» выполнено, но следом пришла остановка", timeout=60)
+    # GitHub недоступен: «СТОП» пробует отправку дважды (2 × 8 с), ответы — после этого
+    assert "Флаг пока не опубликован" in W.wait_sent("СТОП. Новые запуски запрещены", timeout=90)
+    W.wait_sent("«Продолжить» выполнено, но следом пришла остановка", timeout=90)
     assert not any(m.startswith("Продолжаю.") for m in W.sent)
     assert len(W.fires) == 0
+
+
+def test_stop_reaches_a_running_executor_despite_hanging_go(env):
+    """Ответ GPT на второй коммит PR #5 (п. 2): исполнитель уже работает, отправка «ИДИ» зависла
+    в GitHub, владелец шлёт «СТОП». Раньше «СТОП» ждал, пока зависшая отправка не отпустит замок,
+    и мог прийти после неё. Теперь «ИДИ» прерывается, «СТОП» виден исполнителю за секунды и
+    «ИДИ» поверх него не появляется."""
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "задача: добавь функцию mul")
+    W.wait_sent("T-0001: исполнитель запущен")
+    W.refs.add("claude/strong-claim-T-0001-g1")                    # сеанс закрепил задачу и работает
+    wait_flag(env, task="T-0001", gen=1)
+    hook_file = env["origin"] / "hooks" / "pre-receive"          # GitHub зависает на любом «ИДИ»
+    hook_file.write_text("#!/bin/sh\nwhile read old new ref; do\n"
+                         "  if git cat-file -p \"$new:flag.txt\" | grep -q '\"state\":\"GO\"'; then sleep 40; fi\n"
+                         "done\nexit 0\n")
+    hook_file.chmod(0o755)
+    W.say(OWNER, "/go")                                          # публикация «ИДИ» уходит и виснет
+    time.sleep(3)
+    started = time.time()
+    W.say(OWNER, "стоп")
+    end = time.time() + 15
+    while time.time() < end and env["flag_ok"](task="T-0001", gen=1)[1] != "СТОП владельца":
+        time.sleep(0.2)
+    took = time.time() - started
+    assert env["flag_ok"](task="T-0001", gen=1)[1] == "СТОП владельца", env["flag_ok"](task="T-0001", gen=1)
+    assert took < 10, took                                        # хук исполнителя видит «СТОП» за секунды
+    time.sleep(5)
+    assert env["flag_ok"]()[1] == "СТОП владельца"                # прерванное «ИДИ» не легло поверх
+    assert env["rows"]("SELECT status FROM tasks") == [("остановлена",)]
+    assert journal(env, "flag_superseded")                        # «ИДИ» был прерван, а не дождался
+    W.wait_sent("СТОП. Новые запуски запрещены, флаг «СТОП» опубликован", timeout=20)
 
 
 def test_late_or_foreign_create_task_is_refused(env):

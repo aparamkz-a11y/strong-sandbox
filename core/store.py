@@ -180,7 +180,7 @@ class Store:
         return bool(row) and row[0] == "1"
 
     def create_task_limited(self, text: str, limit: int, key: str | None = None,
-                            turn_id: int | None = None) -> tuple[str | None, str]:
+                            turn_id: int | None = None, allow_new: bool = True) -> tuple[str | None, str]:
         """Проверка повтора, «СТОП», суточного лимита и создание задачи — одной транзакцией.
         Возвращает (номер, ""), (номер, "existing") или (None, причина).
 
@@ -190,7 +190,11 @@ class Store:
 
         Ключ занят задачей с ДРУГИМ текстом — (None, "conflict"): после сбоя модель повторила ход
         в другом порядке или другими словами. Ядро не может знать, та ли это задача, поэтому ни
-        новую не создаёт, ни чужой номер не возвращает."""
+        новую не создаёт, ни чужой номер не возвращает.
+
+        allow_new=False (ход восстанавливается после сбоя и уже ставил задачи) — возвращаются только
+        прежние задачи; всё остальное — (None, "replay"): переформулированный повтор на свободном
+        ключе не должен стать второй задачей. Новую задачу владелец поставит отдельным сообщением."""
         now = int(time.time())
         with self.tx() as c:
             row = None
@@ -204,6 +208,8 @@ class Store:
                 row = taken
             if row:
                 return row[0], "existing"
+            if not allow_new:
+                return None, "replay"
             if self._stopped(c):
                 return None, "stopped"
             if not self._take(c, "tasks", limit):
@@ -252,6 +258,10 @@ class Store:
     def mode_result(self, update_id: int) -> dict | None:
         row = self._x("SELECT kind, stopped, applied FROM mode_log WHERE update_id=?", (update_id,)).fetchone()
         return {"kind": row[0], "stopped": json.loads(row[1]), "applied": row[2]} if row else None
+
+    def get_task_key(self, task_id: str) -> str | None:
+        row = self._x("SELECT idem_key FROM tasks WHERE id=?", (task_id,)).fetchone()
+        return row[0] if row else None
 
     def turn_tasks(self, turn_id: int) -> list[list[str]]:
         """Задачи, поставленные Стронгом за ход разговора turn_id: [[номер, начало текста], …].

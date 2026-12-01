@@ -364,3 +364,63 @@ def test_claim_without_generation_blocked(world):
     world["publish"]("GO", 1, tasks={"T-0001": 1})
     r = hook("claim", d, env, {"prompt": "STRONG_TASK_ID=T-0001", "session_id": "x"})
     assert r.returncode == 2 and "поколения" in r.stderr
+
+
+def hang_on_go(origin, seconds):
+    """«GitHub» зависает только на флаге «ИДИ»: хук приёма спит, пока не истечёт срок."""
+    hook_file = origin / "hooks" / "pre-receive"
+    hook_file.write_text("#!/bin/sh\nwhile read old new ref; do\n"
+                         "  if git cat-file -p \"$new:flag.txt\" 2>/dev/null | grep -q '\"state\":\"GO\"'; then "
+                         f"sleep {seconds}; fi\ndone\nexit 0\n")
+    hook_file.chmod(0o755)
+
+
+def origin_flag(world):
+    return run("git", "--git-dir", str(world["origin"]), "show", "strong-flag:flag.txt").stdout
+
+
+def test_stop_aborts_a_hanging_go_publication(world):
+    """Ответ GPT на второй коммит PR #5 (п. 2): «ИДИ» сформирован и висит в отправке, приходит «СТОП».
+    Отправку «ИДИ» можно прервать сразу; на GitHub «ИДИ» не появляется ни сейчас, ни позже."""
+    world["publish"]("GO", 1, tasks={"T-0001": 1})
+    hang_on_go(world["origin"], 30)
+    errors = {}
+
+    def go():
+        try:
+            flagkeeper.publish(world["tmp"] / "flagrepo", str(world["origin"]), world["private"], "GO", 2, REPO,
+                               tasks={"T-0001": 1})
+        except Exception as e:
+            errors["go"] = e
+
+    t = threading.Thread(target=go)
+    t.start()
+    time.sleep(1.5)                                   # «ИДИ» висит в отправке
+    started = time.time()
+    assert flagkeeper.abort_go() is True
+    t.join(5)
+    assert not t.is_alive() and isinstance(errors.get("go"), flagkeeper.Superseded), errors
+    assert time.time() - started < 5
+    assert '"seq":1' in origin_flag(world)           # прерванный «ИДИ» не дошёл
+    world["publish"]("STOP", 3)                       # «СТОП» уходит сразу: хук держит только «ИДИ»
+    assert '"state":"STOP"' in origin_flag(world) and '"seq":3' in origin_flag(world)
+    time.sleep(2)
+    assert '"seq":3' in origin_flag(world)           # и позже «ИДИ» поверх «СТОП» не появился
+    assert flagkeeper.abort_go() is False             # прерывать больше нечего
+
+
+def test_go_publication_has_a_time_limit(world):
+    hang_on_go(world["origin"], 30)
+    started = time.time()
+    with pytest.raises(RuntimeError, match="нет ответа"):
+        flagkeeper.publish(world["tmp"] / "flagrepo", str(world["origin"]), world["private"], "GO", 1, REPO,
+                           push_timeout=2)
+    assert time.time() - started < 8
+
+
+def test_flag_is_not_sent_if_mode_changed_before_push(world):
+    world["publish"]("STOP", 1)
+    with pytest.raises(flagkeeper.Superseded):
+        flagkeeper.publish(world["tmp"] / "flagrepo", str(world["origin"]), world["private"], "GO", 2, REPO,
+                           still_current=lambda: False)
+    assert '"state":"STOP"' in origin_flag(world) and '"seq":1' in origin_flag(world)

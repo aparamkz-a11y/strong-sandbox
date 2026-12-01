@@ -62,25 +62,73 @@ def test_accepted_note():
     assert app.accepted_note([["T-0001", "добавь mul"]]) == "Задача T-0001 принята (поставил Стронг): добавь mul"
 
 
-def test_turn_key_requires_the_current_turn():
+def test_task_requires_the_current_turn(tmp_path):
     """Ответ GPT на PR #5 (п. 2): задача принимается только с номером текущего хода.
     Поздний вызов после таймаута, вызов из прошлого хода, вызов без номера — отказ."""
+    app.store = Store(tmp_path / "db.sqlite")
     assert app.turn_marker(501) == "[STRONG ход 501]"
-    key, turn, why = app.turn_key(501)                         # хода нет
-    assert key is None and turn is None and "нет хода" in why
+    assert app.create_in_turn("а", 501)["why"] == "no_turn"            # хода нет
     app.turn_open(501)
-    assert app.turn_key(501) == ("turn:501:0", 501, "") and app.turn_key("501") == ("turn:501:1", 501, "")
+    assert app.create_in_turn("а", 501)["task_id"] == "T-0001"
+    assert app.create_in_turn("б", "501")["task_id"] == "T-0002"
     for bad in (None, "", "abc", 500, 502, [501]):
-        key, turn, why = app.turn_key(bad)
-        assert key is None and "не совпадает" in why, bad
-    assert app.turn_key(501) == ("turn:501:2", 501, "")      # отказы счётчик вызовов не сдвигают
+        assert app.create_in_turn("в", bad)["why"] == "wrong_turn", bad
+    assert app.create_in_turn("в", 501)["task_id"] == "T-0003"         # отказы счётчик вызовов не сдвигают
+    assert app.store.get_task_key("T-0003") == "turn:501:2"
     app.turn_close()
-    assert app.turn_key(501)[2]                                # ход закончился — поздний вызов отклонён
-    app.turn_open(501)                                         # ядро упало, тот же ход выполняется заново
-    assert app.turn_key(501) == ("turn:501:0", 501, "")        # ключи считаются заново; текст сверит база
-    app.turn_close()
+    assert app.create_in_turn("г", 501)["why"] == "no_turn"            # ход закончился — поздний вызов отклонён
     app.turn_open(502)
-    assert app.turn_key(501)[2] and app.turn_key(502) == ("turn:502:0", 502, "")   # вызов прошлого хода
+    assert app.create_in_turn("д", 501)["why"] == "wrong_turn"         # вызов прошлого хода
+    assert app.create_in_turn("д", 502)["task_id"] == "T-0004"
+    app.turn_close()
+    assert app.store.used("tasks") == 4
+
+
+def test_task_creation_and_turn_close_are_atomic(tmp_path, monkeypatch):
+    """Ответ GPT на второй коммит PR #5 (п. 1): между проверкой хода и записью задачи ход мог
+    закрыться (таймаут Hermes), ядро собирало подтверждение — и задача появлялась уже без него.
+    Искусственная задержка 0,5 с между проверкой и записью."""
+    import time
+    app.store = Store(tmp_path / "db.sqlite")
+    app.turn_open(301)
+    real = app.store.create_task_limited
+
+    def slow(*a, **k):
+        time.sleep(0.5)
+        return real(*a, **k)
+
+    monkeypatch.setattr(app.store, "create_task_limited", slow)
+    res = {}
+    t = threading.Thread(target=lambda: res.update(app.create_in_turn("задача", 301)))
+    t.start()
+    time.sleep(0.1)                         # проверка хода пройдена, запись ещё идёт
+    app.turn_close()                        # ход закрывается
+    accepted = app.store.turn_tasks(301)    # ядро собирает подтверждение
+    t.join()
+    assert res["ok"] and accepted == [[res["task_id"], "задача"]], (res, accepted)
+
+
+def test_replayed_turn_returns_only_old_tasks(tmp_path):
+    """Ответ GPT на второй коммит PR #5 (п. 3): после сбоя модель повторяет ход и пишет прежнюю
+    задачу другими словами на свободном номере вызова. Это не должно стать второй задачей."""
+    app.store = Store(tmp_path / "db.sqlite")
+    app.turn_open(7)
+    assert app.create_in_turn("задача А", 7)["task_id"] == "T-0001"
+    app.turn_close()
+    app.turn_open(7)                                                     # ход выполняется заново
+    assert app.create_in_turn("задача А другими словами", 7)["why"] == "conflict"   # номер 0 занят А
+    assert app.create_in_turn("задача А ещё иначе", 7)["why"] == "replay"           # номер 1 свободен
+    r = app.create_in_turn("задача А", 7)                                 # дословный повтор — прежняя
+    assert r["task_id"] == "T-0001" and r["existing"]
+    app.turn_close()
+    assert app.store.used("tasks") == 1
+    app.turn_open(8)                                                     # обычный новый ход
+    assert app.create_in_turn("задача Б", 8)["task_id"] == "T-0002"
+    app.turn_close()
+    app.turn_open(9)                                                     # ход упал до первой задачи —
+    app.turn_close()
+    app.turn_open(9)                                                     # повтор ведёт себя как новый ход
+    assert app.create_in_turn("задача В", 9)["task_id"] == "T-0003"
     app.turn_close()
 
 
@@ -108,6 +156,9 @@ def test_create_task_is_idempotent_by_key(tmp_path):
     s.stop_all()
     assert s.create_task_limited("добавь mul", 6, key="turn:501:0", turn_id=501) == ("T-0001", "existing")
     assert s.create_task_limited("другое", 6, key="turn:501:0", turn_id=501) == (None, "conflict")
+    # восстановленный ход: прежние задачи — да, новые — нет
+    assert s.create_task_limited("добавь mul", 6, key="turn:501:9", turn_id=501, allow_new=False) == ("T-0001", "existing")
+    assert s.create_task_limited("иначе", 6, key="turn:501:9", turn_id=501, allow_new=False) == (None, "replay")
     assert s.create_task_limited("новая", 6, key="upd:505") == (None, "stopped")
     assert s.used("tasks") == 6
 
