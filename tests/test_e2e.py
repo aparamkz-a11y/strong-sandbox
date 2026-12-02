@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from core import flag  # noqa: E402
 from core.store import today  # noqa: E402
+from conftest import hang_hook  # noqa: E402
 
 OWNER, STRANGER, GROUP = 111, 999, -5005
 REPO = "owner/sandbox"
@@ -255,6 +256,7 @@ def env(tmp_path):
     log = state / "core.log"
     if log.exists():
         print("core.log (хвост):\n" + "\n".join(log.read_text(errors="replace").splitlines()[-40:]))
+    (origin / "release-hang").touch()       # зависшие проверки «GitHub» отпускаются вместе с тестом
     for p in procs:
         if p.poll() is None:
             p.kill()
@@ -629,9 +631,7 @@ def test_stop_reaches_a_running_executor_despite_hanging_go(env):
     W.refs.add("claude/strong-claim-T-0001-g1")                    # сеанс закрепил задачу и работает
     wait_flag(env, task="T-0001", gen=1)
     hook_file = env["origin"] / "hooks" / "pre-receive"          # GitHub зависает на любом «ИДИ»
-    hook_file.write_text("#!/bin/sh\nwhile read old new ref; do\n"
-                         "  if git cat-file -p \"$new:flag.txt\" | grep -q '\"state\":\"GO\"'; then sleep 40; fi\n"
-                         "done\nexit 0\n")
+    hook_file.write_text(hang_hook(40))
     hook_file.chmod(0o755)
     W.say(OWNER, "/go")                                          # публикация «ИДИ» уходит и виснет
     time.sleep(3)
