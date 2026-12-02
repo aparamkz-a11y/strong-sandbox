@@ -14,6 +14,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from core import flag, flagkeeper  # noqa: E402
+from conftest import hang_hook  # noqa: E402
 
 HOOK = ROOT / ".claude" / "hooks" / "strong_guard.py"
 REPO = "owner/sandbox"
@@ -49,8 +50,9 @@ def world(tmp_path):
     def publish(state, seq, tasks=None, now=None):
         flagkeeper.publish(tmp_path / "flagrepo", str(origin), private_pem, state, seq, REPO, tasks=tasks, now=now)
 
-    return {"origin": origin, "private": private_pem, "public": public_pem, "session": session,
-            "publish": publish, "tmp": tmp_path}
+    yield {"origin": origin, "private": private_pem, "public": public_pem, "session": session,
+           "publish": publish, "tmp": tmp_path}
+    (origin / "release-hang").touch()       # зависшие проверки «GitHub» отпускаются вместе с тестом
 
 
 def hook(mode, cwd, env, payload=None):
@@ -367,11 +369,9 @@ def test_claim_without_generation_blocked(world):
 
 
 def hang_on_go(origin, seconds):
-    """«GitHub» зависает только на флаге «ИДИ»: хук приёма спит, пока не истечёт срок."""
+    """«GitHub» зависает только на флаге «ИДИ» (см. conftest.hang_hook)."""
     hook_file = origin / "hooks" / "pre-receive"
-    hook_file.write_text("#!/bin/sh\nwhile read old new ref; do\n"
-                         "  if git cat-file -p \"$new:flag.txt\" 2>/dev/null | grep -q '\"state\":\"GO\"'; then "
-                         f"sleep {seconds}; fi\ndone\nexit 0\n")
+    hook_file.write_text(hang_hook(seconds))
     hook_file.chmod(0o755)
 
 
@@ -449,3 +449,46 @@ def test_stop_between_last_check_and_push_registration(world):
     assert time.time() - started < 5
     assert '"seq":1' in origin_flag(world)           # прерванный «ИДИ» не дошёл
     assert flagkeeper.abort_go() is False
+
+
+def test_abort_during_ref_update_leaves_no_stale_lock(world):
+    """Задача 18 (решение GPT по PR #7): «СТОП» прерывает отправку «ИДИ» ровно в тот момент, когда
+    «GitHub» уже записывает ссылку и держит замок. Раньше в тестах прерывание убивало и приёмную
+    сторону: замок refs/heads/strong-flag.lock оставался навсегда, и следующий «СТОП» не уходил.
+    Теперь приёмная сторона, как сервер GitHub, сама доводит запись и снимает замок; «СТОП» с
+    бо́льшим номером ложится поверх."""
+    origin = world["origin"]
+    world["publish"]("GO", 1, tasks={"T-0001": 1})
+    hook_file = origin / "hooks" / "reference-transaction"       # запись ссылки идёт 3 с под замком
+    hook_file.write_text("#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n"
+                         "grep -q refs/heads/strong-flag || exit 0\n"
+                         "[ -e slow-update ] || exit 0\ntouch in-update\nsleep 3\nexit 0\n")
+    hook_file.chmod(0o755)
+    (origin / "slow-update").touch()
+    errors = {}
+
+    def go():
+        try:
+            flagkeeper.publish(world["tmp"] / "flagrepo", str(origin), world["private"], "GO", 2, REPO,
+                               tasks={"T-0001": 1})
+        except Exception as e:
+            errors["go"] = e
+
+    t = threading.Thread(target=go)
+    t.start()
+    end = time.time() + 15
+    while time.time() < end and not (origin / "in-update").exists():
+        time.sleep(0.05)
+    assert (origin / "in-update").exists(), "запись ссылки не началась"
+    assert flagkeeper.abort_go() is True                         # отправка оборвана посреди записи
+    t.join(10)
+    assert not t.is_alive() and isinstance(errors.get("go"), flagkeeper.Superseded), errors
+    (origin / "slow-update").unlink()
+    lock = origin / "refs" / "heads" / "strong-flag.lock"
+    end = time.time() + 15
+    while time.time() < end and lock.exists():
+        time.sleep(0.1)
+    assert not lock.exists(), "на «GitHub» остался замок после прерванной отправки"
+    world["publish"]("STOP", 3)
+    text = origin_flag(world)
+    assert '"state":"STOP"' in text and '"seq":3' in text, text
