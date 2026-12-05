@@ -1,0 +1,14 @@
+[Unit]
+Description=STRONG: сетевые правила ролей (nftables)
+DefaultDependencies=no
+Before=network-pre.target strong-proxy.service strong-core.service strong-hermes.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/strong/strong.nft
+ExecStop=/usr/sbin/nft delete table inet strong
+
+[Install]
+WantedBy=multi-user.target

@@ -20,8 +20,9 @@ class TelegramError(Exception):
 class Telegram:
     """Ядро — единственный получатель сообщений бота (getUpdates). Hermes к Telegram не подключён."""
 
-    def __init__(self, token: str, base: str):
+    def __init__(self, token: str, base: str, file_base: str | None = None):
         self._base = f"{base}/bot{token}"
+        self._file_base = f"{file_base or base + '/file'}/bot{token}"
 
     def _call(self, method: str, http: str, timeout: int, **kw) -> dict:
         try:
@@ -38,14 +39,40 @@ class Telegram:
             raise TelegramError(f"Telegram {method}: ok=false")
         return data
 
-    def get_updates(self, offset: int, timeout: int = 25) -> list[dict]:
+    def get_updates(self, offset: int, timeout: int = 25, callbacks: bool = False) -> list[dict]:
+        allowed = '["message","callback_query"]' if callbacks else '["message"]'
         return self._call("getUpdates", "GET", timeout + 10,
-                          params={"offset": offset, "timeout": timeout, "allowed_updates": '["message"]'})["result"]
+                          params={"offset": offset, "timeout": timeout, "allowed_updates": allowed})["result"]
 
-    def send(self, chat_id: int, text: str) -> None:
-        for i in range(0, max(len(text), 1), 3900):  # лимит Telegram — 4096 символов
-            self._call("sendMessage", "POST", 30, json={"chat_id": chat_id, "text": text[i:i + 3900],
-                                                         "disable_web_page_preview": True})
+    def send(self, chat_id: int, text: str, buttons: list | None = None) -> None:
+        """buttons — ряды кнопок [(надпись, данные)], крепятся к последней части сообщения."""
+        parts = [text[i:i + 3900] for i in range(0, max(len(text), 1), 3900)]  # лимит Telegram — 4096
+        for n, part in enumerate(parts):
+            body = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
+            if buttons and n == len(parts) - 1:
+                body["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row]
+                                                            for row in buttons]}
+            self._call("sendMessage", "POST", 30, json=body)
+
+    def answer_callback(self, callback_id: str, text: str = "") -> None:
+        self._call("answerCallbackQuery", "POST", 15, json={"callback_query_id": callback_id, "text": text[:180]})
+
+    def download(self, file_id: str, max_bytes: int) -> bytes:
+        """Файл из Telegram (голосовое сообщение). Ошибки — без адреса: в нём токен бота."""
+        info = self._call("getFile", "GET", 30, params={"file_id": file_id})["result"]
+        if int(info.get("file_size") or 0) > max_bytes:
+            raise TelegramError("Telegram getFile: файл слишком большой")
+        path = str(info.get("file_path") or "")
+        if not path or ".." in path or path.startswith("/"):
+            raise TelegramError("Telegram getFile: нет пути файла")
+        try:
+            r = requests.get(f"{self._file_base}/{path}", timeout=60, stream=True)
+            data = r.raw.read(max_bytes + 1, decode_content=True)
+        except requests.RequestException as e:
+            raise TelegramError(f"Telegram file: сеть ({type(e).__name__})") from None
+        if r.status_code != 200 or len(data) > max_bytes:
+            raise TelegramError(f"Telegram file: ответ {r.status_code}", r.status_code)
+        return data
 
 
 BOT_TOKEN_RE = re.compile(r"\d{6,}:[A-Za-z0-9_-]{30,}")

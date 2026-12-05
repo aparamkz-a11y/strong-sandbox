@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# strong-kill — аварийная остановка всего STRONG (root). Оставляет «СТОП» в базе ядра:
+# после перезапуска или перезагрузки ядро продолжит в режиме «СТОП», пока владелец не напишет /go.
+# Сетевые правила не снимаются (они только ограничивают). Включить снова: strong-secrets start.
+set -uo pipefail
+[ "$(id -u)" = 0 ] || { echo "strong-kill запускается от root."; exit 2; }
+ROLES=(strong-exec@1.service strong-exec@2.service strong-exec@3.service strong-arch-claude.service
+       strong-arch-gpt.service strong-voice.service)
+USERS=(strong-core strong-hermes strong-exec1 strong-exec2 strong-exec3 strong-arch-claude strong-arch-gpt strong-voice)
+t0=$(date +%s)
+# 1) роли — первыми: systemd убивает всю cgroup каждого юнита (фон, setsid, nohup, двойной fork)
+systemctl stop "${ROLES[@]}" 2>/dev/null
+# 2) ядро — чтобы оно больше не публиковало «ИДИ»; локальный флаг исчезает вместе с ним
+systemctl stop strong-core.service 2>/dev/null
+# 3) «СТОП» в закрытой базе ядра
+if [ -f /var/lib/strong/core/core.sqlite ]; then
+  runuser -u strong-core -- env -i HOME=/var/lib/strong/core STRONG_STATE=/var/lib/strong/core LANG=C.UTF-8 \
+    /opt/strong/venv/bin/python -I -c \
+    "import sys; sys.path.insert(0, '/opt/strong/src'); from core import cli; sys.exit(cli.main(['cli', 'stop']))" \
+    || echo "Не удалось записать СТОП в базу (ядро и роли всё равно погашены)."
+fi
+# 4) Hermes и прокси
+systemctl stop strong-hermes.service strong-proxy.service 2>/dev/null
+# 5) контроль: ни одного процесса пользователей STRONG
+for u in "${USERS[@]}"; do id "$u" >/dev/null 2>&1 && pkill -KILL -u "$u" 2>/dev/null; done
+sleep 1
+left=0
+for u in "${USERS[@]}"; do id "$u" >/dev/null 2>&1 && left=$((left + $(pgrep -u "$u" | wc -l))); done
+echo "STRONG остановлен за $(( $(date +%s) - t0 )) с. Живых процессов STRONG: $left. Режим: СТОП."
+echo "Включить снова: strong-secrets start (после этого — /go боту)."
+[ "$left" = 0 ]

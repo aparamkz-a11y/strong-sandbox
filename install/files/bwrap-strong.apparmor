@@ -1,0 +1,10 @@
+# STRONG: песочнице Claude Code (bubblewrap) нужны пространства имён пользователя.
+# Ubuntu 24.04 запрещает их непривилегированным программам; профиль разрешает только /usr/bin/bwrap
+# (как в документации Claude Code). Остальные программы ограничение сохраняют.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+  include if exists <local/bwrap>
+}
