@@ -220,8 +220,8 @@ def tcp(host: str, port: int, timeout: float = 4) -> bool:
 
 
 def via_proxy(port: int, target: str) -> int:
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+    try:                                  # 25 с: прокси сам ждёт ответа сервера до 20 с
+        with socket.create_connection(("127.0.0.1", port), timeout=25) as s:
             s.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
             line = s.recv(200).split(b"\r\n", 1)[0].decode(errors="replace")
             return int(line.split()[1]) if line.startswith("HTTP/") else -1
@@ -249,7 +249,12 @@ def m3() -> None:
             check(f"M3 через свой прокси {host}", code != 200, f"ответ {code}")
         for host in net["allowed_hosts"]:
             code = via_proxy(own, f"{host}:443")
-            check(f"M3 разрешённый адрес {host}", code == 200, f"ответ {code}")
+            if code != 200:                     # сбой связи у провайдера — ещё одна попытка
+                time.sleep(3)
+                code2 = via_proxy(own, f"{host}:443")
+                code = code2 if code2 == 200 else code
+            check(f"M3 разрешённый адрес {host}", code == 200,
+                  f"ответ {code}" + (" (-1 — прокси не ответил: нет связи с сервером)" if code == -1 else ""))
     if cfg.get("bwrap"):
         r = run(["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-all",
                  "--die-with-parent", "/bin/true"])

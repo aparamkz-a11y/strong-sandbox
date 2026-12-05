@@ -350,6 +350,33 @@ def test_proxy_never_connects_to_private_addresses():
                                                                                    ["api.anthropic.com"])
 
 
+def test_proxy_falls_back_to_next_vetted_address(monkeypatch):
+    """Первый адрес не отвечает («чёрная дыра» IPv6) — прокси подключается к следующему проверенному."""
+    import asyncio
+    m = load_script(ROOT / "core/egress_proxy.py", "egress_proxy_fb")
+    assert m.order_ips(["2606:4700::1", "104.18.32.47", "2a06::2", "172.64.155.209"]) == \
+        ["104.18.32.47", "172.64.155.209", "2606:4700::1", "2a06::2"]
+    tried = []
+
+    async def fake_open(ip, port):
+        tried.append(ip)
+        if ip == "104.18.32.47":
+            await asyncio.sleep(10)              # не отвечает
+        if ip == "172.64.155.209":
+            raise OSError("сеть недоступна")
+        return "r", "w"
+    monkeypatch.setattr(m.asyncio, "open_connection", fake_open)
+    t0 = time.time()
+    assert asyncio.run(m.connect_first(["2606:4700::1", "104.18.32.47", "172.64.155.209"], 443, per_try=0.3)) == ("r", "w")
+    assert tried == ["104.18.32.47", "172.64.155.209", "2606:4700::1"] and time.time() - t0 < 3
+    tried.clear()
+    try:
+        asyncio.run(m.connect_first(["104.18.32.47"], 443, per_try=0.2, total=0.5))
+        raise AssertionError("должно было упасть")
+    except (OSError, asyncio.TimeoutError):
+        pass
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))

@@ -90,7 +90,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, rol
         ips = [i[4][0] for i in infos if public_ip(i[4][0])]
         if not ips:
             raise OSError("нет публичного адреса")
-        up_r, up_w = await asyncio.wait_for(asyncio.open_connection(ips[0], 443), 20)
+        up_r, up_w = await connect_first(ips, 443)
     except (OSError, asyncio.TimeoutError) as e:
         log(role, host, "ошибка", type(e).__name__)
         writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -102,6 +102,28 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, rol
     sent, received = [0], [0]
     await asyncio.gather(_pipe(reader, up_w, sent), _pipe(up_r, writer, received))
     log(role, host, "разрешено", f"отправлено {sent[0]} Б, получено {received[0]} Б")
+
+
+def order_ips(ips: list[str]) -> list[str]:
+    """Сначала IPv4, затем IPv6: у сервера IPv6 бывает «чёрной дырой» (соединение не отвечает),
+    и одна такая попытка раньше съедала весь срок соединения."""
+    v4 = [i for i in ips if ":" not in i]
+    return v4 + [i for i in ips if ":" in i]
+
+
+async def connect_first(ips: list[str], port: int, per_try: float = 4, total: float = 20):
+    """Подключение к первому отвечающему из проверенных адресов (имя заново не разрешается)."""
+    deadline = time.monotonic() + total
+    last: BaseException = OSError("нет адресов")
+    for ip in order_ips(ips):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            return await asyncio.wait_for(asyncio.open_connection(ip, port), min(per_try, left))
+        except (OSError, asyncio.TimeoutError) as e:
+            last = e
+    raise last
 
 
 async def main(config_path: str) -> None:
