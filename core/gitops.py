@@ -8,7 +8,7 @@
   слишком большие файлы — отказ);
 - сравнивает с базой; служебный мусор (__pycache__, .pytest_cache, *.pyc) не считается изменением;
 - пропускает только разрешённые пути; запрещённые — отказ всей отправки;
-- коммитит и отправляет ветку claude/strong-<номер>, создаёт PR.
+- коммитит и отправляет ветку claude/strong-launch-<номер>, создаёт PR.
 """
 from __future__ import annotations
 
@@ -71,11 +71,16 @@ def repo() -> Path:
 def fetch() -> None:
     git("fetch", "-q", "--prune", "--no-tags", "origin",
         "+refs/heads/main:refs/remotes/origin/main",
-        "+refs/heads/claude/strong-T-*:refs/remotes/origin/claude/strong-T-*", repo=repo(), timeout=300)
+        f"+refs/heads/{BRANCH_PREFIX}T-*:refs/remotes/origin/{BRANCH_PREFIX}T-*", repo=repo(), timeout=300)
+
+
+# Ветки задач ЗАПУСК-1 — в своём пространстве имён: номера задач в базе запуска начинаются с T-0001
+# и совпали бы со старыми ветками этапа А (claude/strong-T-0001 с открытым PR #4 уже есть на GitHub).
+BRANCH_PREFIX = "claude/strong-launch-"
 
 
 def branch_name(task_id: str) -> str:
-    return f"claude/strong-{task_id}"
+    return f"{BRANCH_PREFIX}{task_id}"
 
 
 def remote_sha(branch: str) -> str | None:
@@ -212,7 +217,7 @@ def compare(base: Tree, result: Tree, extra: list[str]) -> Changes:
 # ---------------------------------------------------------------- коммит, push, PR
 def commit_and_push(task_id: str, base_sha: str, ch: Changes, message: str, when: int,
                     expect_remote: str | None) -> str:
-    """Коммит поверх base_sha и push в claude/strong-<номер>. Дата коммита фиксирована (when):
+    """Коммит поверх base_sha и push в claude/strong-launch-<номер>. Дата коммита фиксирована (when):
     повтор шага после сбоя ядра даёт тот же коммит, и push ничего не меняет.
     expect_remote — какой должна быть ветка на GitHub до push (None — ветки быть не должно)."""
     d = repo()

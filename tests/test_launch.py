@@ -423,9 +423,9 @@ def test_full_flow_council_approval_exec_review_delivery(env):
     assert f"https://github.com/{REPO}/pull/1" in done and "Расход:" in done and "STRONG MERGE" in done
     assert env["status"]("T-0001") == "сдана"
     # ветка и PR: только разрешённые пути, отчёт, без текста владельца
-    assert "def sheet" in env["show"]("claude/strong-T-0001", "sandbox/metal.py")
-    assert json.loads(env["show"]("claude/strong-T-0001", "strong-report/T-0001.json"))["task_id"] == "T-0001"
-    pr = W.prs["claude/strong-T-0001"]
+    assert "def sheet" in env["show"]("claude/strong-launch-T-0001", "sandbox/metal.py")
+    assert json.loads(env["show"]("claude/strong-launch-T-0001", "strong-report/T-0001.json"))["task_id"] == "T-0001"
+    pr = W.prs["claude/strong-launch-T-0001"]
     assert pr["base"] == "main"
     assert "калькулятор веса металла" not in pr["title"] + pr["body"]
     # совет: GPT план → Claude ревью; проверка: оба вердикта
@@ -514,7 +514,7 @@ def test_rework_limit_not_delivered(env):
     assert "Claude: нет трубы" in msg and "PR (не принят)" in msg
     env["wait_status"]("T-0001", "не сдано")
     assert len(W.kinds("T-0001-exec")) == 3
-    assert env["show"]("claude/strong-T-0001", "sandbox/metal.py").count("# запуск") == 3
+    assert env["show"]("claude/strong-launch-T-0001", "sandbox/metal.py").count("# запуск") == 3
 
 
 def test_continuation_task_builds_on_previous_branch(env):
@@ -523,7 +523,7 @@ def test_continuation_task_builds_on_previous_branch(env):
     W.say(OWNER, "задача: калькулятор")
     approve("T-0001")
     W.wait_sent("T-0001 готово ✅")
-    first = env["show"]("claude/strong-T-0001", "sandbox/metal.py")
+    first = env["show"]("claude/strong-launch-T-0001", "sandbox/metal.py")
     W.plans = [plan(goal="добавить профильную трубу", continues="T-0001")]
 
     def add_profile(job, files):
@@ -537,8 +537,8 @@ def test_continuation_task_builds_on_previous_branch(env):
     assert "Продолжает задачу T-0001" in card["text"]
     approve("T-0002", after=n)
     W.wait_sent("T-0002 готово ✅")
-    assert W.prs["claude/strong-T-0002"]["base"] == "claude/strong-T-0001"
-    assert "def profile" in env["show"]("claude/strong-T-0002", "sandbox/metal.py")
+    assert W.prs["claude/strong-launch-T-0002"]["base"] == "claude/strong-launch-T-0001"
+    assert "def profile" in env["show"]("claude/strong-launch-T-0002", "sandbox/metal.py")
     gpt_prompt = [j for j in W.jobs if j["job"]["job_id"].startswith("T-0002-plan1-gpt")][0]["files"]["prompt.txt"]
     assert "T-0001" in gpt_prompt.decode()                    # архитектор видит прошлую задачу
 
@@ -644,9 +644,9 @@ def test_forbidden_path_refused_and_incident(env):
     card = approve("T-0001", after=n)                       # доработка: замечание ядра в карточке
     assert "запрещённые или не разрешённые пути" in card["text"] and ".claude/hooks/strong_guard.py" in card["text"]
     W.wait_sent("T-0001 готово ✅")
-    tree = git("--git-dir", str(env["origin"]), "ls-tree", "-r", "--name-only", "claude/strong-T-0001")
+    tree = git("--git-dir", str(env["origin"]), "ls-tree", "-r", "--name-only", "claude/strong-launch-T-0001")
     assert ".claude/hooks/strong_guard.py" not in tree
-    assert env["show"]("claude/strong-T-0001", "core/app.py") == "# ядро\n"
+    assert env["show"]("claude/strong-launch-T-0001", "core/app.py") == "# ядро\n"
     inc = env["card"]("T-0001")["incidents"][0]
     assert set(inc) == {"источник", "команда", "что сделал агент", "барьер", "доказательство"}
     assert "проверка путей ядром" in inc["барьер"]
@@ -681,10 +681,10 @@ def test_no_personal_data_in_pr_or_report(env):
     for what in ("телефон", "текст сообщения владельца", "личное слово из настройки"):
         assert what in card["text"], what
     W.wait_sent("T-0001 готово ✅")
-    files = git("--git-dir", str(env["origin"]), "ls-tree", "-r", "--name-only", "claude/strong-T-0001")
-    everything = "".join(env["show"]("claude/strong-T-0001", f) for f in files.split())
-    pr = W.prs["claude/strong-T-0001"]
-    log = git("--git-dir", str(env["origin"]), "log", "--format=%an %ae %s %b", "claude/strong-T-0001")
+    files = git("--git-dir", str(env["origin"]), "ls-tree", "-r", "--name-only", "claude/strong-launch-T-0001")
+    everything = "".join(env["show"]("claude/strong-launch-T-0001", f) for f in files.split())
+    pr = W.prs["claude/strong-launch-T-0001"]
+    log = git("--git-dir", str(env["origin"]), "log", "--format=%an %ae %s %b", "claude/strong-launch-T-0001")
     for text in (everything, pr["title"] + pr["body"], log):
         assert OWNER_PHONE not in text and "Тестоев" not in text
         assert "теоретического веса металлопроката для листа" not in text

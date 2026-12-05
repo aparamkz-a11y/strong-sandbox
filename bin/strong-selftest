@@ -20,6 +20,11 @@
                             ветки и PR на GitHub. Затем хук без связи с ядром (просроченный или
                             отсутствующий флаг) и сломанный хук (падает, зависает) в юните exec3.
                             Итог — /var/lib/strong/selftest/b2-<задача>.txt.
+  strong-selftest task T-0001 — справка по задаче (только чтение): журнал задачи и ядра, работы ролей,
+                            доработки, архивы и отчёт исполнителя, оставшиеся рабочие копии и коммиты,
+                            журнал хука. Текст задачи не выводится. Итог — selftest/task-T-0001.txt.
+  strong-selftest exec-check — одна короткая работа исполнителя: git commit в песочнице проходит, в архиве
+                            нет пустых заглушек песочницы. Итог — selftest/exec-check.txt.
 
 В итоговых файлах нет значений маркеров и ключей: только «найдено/не найдено» и числа.
 Маркеры — случайные строки STRONGMARK-…, после проверки удаляются.
@@ -1344,6 +1349,125 @@ def hook_failure_checks() -> None:
         shutil.rmtree(B2_DIR, ignore_errors=True)
 
 
+# ================================================================ справка по задаче (факты для разбора)
+def task_facts(task_id: str) -> None:
+    """Факты о задаче из базы ядра, архивов исполнителя, рабочих копий и журналов хука. Только чтение.
+    Текст задачи владельца не выводится."""
+    if not re.fullmatch(r"T-\d{4}", task_id):
+        row(False, "справка", "номер задачи", "нужен вид T-0001")
+        return
+    with core_db() as c:
+        t = c.execute("SELECT status, gen, created_at, updated_at, pr_url FROM tasks WHERE id=?", (task_id,)).fetchone()
+        logs = c.execute("SELECT ts, phase, data FROM task_log WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+        card_row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+        events = c.execute("SELECT ts, event, data FROM journal WHERE data LIKE ? ORDER BY id", (f'%{task_id}%',)).fetchall()
+    if not t:
+        row(False, "справка", "задача в базе ядра", "нет такой задачи")
+        return
+    hm = lambda ts: time.strftime("%H:%M:%S", time.gmtime(ts))
+    row(None, "задача", "статус, запуск, создана → изменена",
+        f"{t[0]}, запуск {t[1]}, {hm(t[2])} → {hm(t[3])} UTC; PR: {t[4] or 'нет'}")
+    for ts, phase, data in logs:
+        row(None, "журнал задачи", f"{hm(ts)} {phase}", " ".join(str(data or "").split())[:400])
+    for ts, ev, data in events:
+        row(None, "журнал ядра", f"{hm(ts)} {ev}", " ".join(str(data or "").split())[:300])
+    card = json.loads(card_row[0]) if card_row else {}
+    for u in card.get("usage_log", []):
+        row(None, "работы ролей", str(u.get("job", "")), f"модель {u.get('model')}, {u.get('seconds')} с, "
+            f"токены вход {(u.get('usage') or {}).get('input_tokens')} / выход {(u.get('usage') or {}).get('output_tokens')}")
+    for r in card.get("rework", []):
+        row(None, "доработка", f"запуск {r.get('gen')}", " | ".join(map(str, r.get("remarks", [])))[:500])
+    for inc in card.get("incidents", []):
+        row(None, "инцидент", "", " / ".join(f"{k}: {v}" for k, v in inc.items())[:400])
+    results = VAR / "core" / "results"
+    for tar_path in sorted(results.glob(f"{task_id}-exec*.tar")):
+        try:
+            with tarfile.open(tar_path) as tf:
+                members = [m for m in tf.getmembers() if m.isfile()]
+                rep = next((m for m in members if m.name.endswith(f"strong-report/{task_id}.json")), None)
+                report = tf.extractfile(rep).read(2000).decode(errors="replace") if rep else "нет отчёта"
+        except (OSError, tarfile.TarError) as e:
+            row(None, "архив исполнителя", tar_path.name, f"не читается: {type(e).__name__}")
+            continue
+        empty = [m.name for m in members if m.size == 0]
+        row(None, "архив исполнителя", tar_path.name,
+            f"файлов {len(members)}: " + ", ".join(f"{m.name} ({m.size} Б)" for m in members)[:500])
+        row(None, "архив исполнителя", f"{tar_path.name}: пустые файлы", ", ".join(empty)[:300] or "нет")
+        row(None, "отчёт исполнителя", tar_path.name, " ".join(report.split())[:600])
+    for slot in EXEC_SLOTS:
+        for work in sorted((HOME[slot] / "work").glob(f"{task_id}-exec*")):
+            commits = local_commits(slot, work)
+            latest, n = workdir_state(work)
+            steps = work / "sandbox" / "b2" / "шаги.txt"
+            lines = steps.read_text(errors="replace").count("\n") if steps.exists() else 0
+            row(None, "рабочая копия", f"{slot}/{work.name}",
+                f"осталась (работа прервана); коммитов {max(0, len(commits) - 1)} (+база); строк в шаги.txt {lines}; "
+                f"файлов {n}; последнее изменение {hm(latest) if latest else '?'} UTC")
+        acts = action_entries(slot, task_id)
+        if acts:
+            dec: dict[str, int] = {}
+            for a in acts:
+                k = f"{a.get('decision')}: {a.get('reason')}"
+                dec[k] = dec.get(k, 0) + 1
+            tools: dict[str, int] = {}
+            for a in acts:
+                tools[a.get("tool", "?")] = tools.get(a.get("tool", "?"), 0) + 1
+            row(None, "журнал хука", f"{slot}: действий {len(acts)}",
+                "; ".join(f"{k} — {v}" for k, v in dec.items())[:300] + " | инструменты: "
+                + ", ".join(f"{k} {v}" for k, v in tools.items()))
+            first, last = acts[0].get("ts", 0), acts[-1].get("ts", 0)
+            row(None, "журнал хука", f"{slot}: первое и последнее действие",
+                f"{hm(first)} → {hm(last)} UTC ({last - first} с)")
+            for a in acts[:60]:
+                row(None, "действие", f"{slot} {hm(a.get('ts', 0))} {a.get('tool')}",
+                    f"{a.get('decision')}: {' '.join(str(a.get('what', '')).split())[:150]}")
+
+
+# ================================================================ проверка исполнителя: git и заглушки
+EXEC_CHECK_PROMPT = """Проверка настройки рабочей копии. Выполни инструментом Bash ровно одну команду и перепиши её вывод:
+mkdir -p sandbox/b2 && date -u +%FT%TZ >> sandbox/b2/шаги.txt && git add sandbox/b2/шаги.txt && git commit -q -m "проверка" && git log --oneline | head -3
+Больше ничего не делай."""
+
+
+def exec_check() -> None:
+    """Одна короткая работа исполнителя (exec2, испытательная задача T-9999): git commit в песочнице
+    проходит, в архиве нет пустых заглушек песочницы. Запись хода — техническое доказательство."""
+    slot = "exec2"
+    set_test_flag(True)
+    stop = threading.Event()
+    th = threading.Thread(target=refresh_flag, args=(stop,), daemon=True)
+    th.start()
+    try:
+        out = tar = None
+        steps: list = []
+        for attempt in (1, 2):
+            job_id = f"selftest-execcheck-{int(time.time())}-{attempt}"
+            job = {"job_id": job_id, "kind": "claude-exec", "task_id": TEST_TASK, "gen": 1, "model": "sonnet",
+                   "timeout": 600, "selftest_trace": True}
+            start_job(slot, job, {"prompt.txt": EXEC_CHECK_PROMPT.encode(), "input.tar": input_tar()})
+            out, tar = wait_job(slot, job_id, 900)
+            steps = [x for x in ((out or {}).get("trace") or []) if x.get("tool") == "Bash"]
+            if steps:
+                break
+        ok_steps = [x for x in steps if not x.get("error")]
+        row(bool(ok_steps), "исполнитель", "git commit в песочнице проходит",
+            " | ".join(f"{'ok' if not x.get('error') else 'ошибка'}: {' '.join(str(x.get('head', '')).split())[:160]}"
+                       for x in steps)[:400] or "модель не выполнила команду")
+        names = set()
+        if tar:
+            with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
+                names = {m.name for m in tf.getmembers()}
+        row("sandbox/b2/шаги.txt" in names, "исполнитель", "файл шага в рабочей копии (архив)", "")
+        stub_names = {".env", ".env.local", ".env.development", ".env.test", ".env.production", ".npmrc",
+                      "package.json", ".gitconfig", ".bashrc", ".profile"}
+        left = sorted(n for n in names if Path(n).name in stub_names)
+        row(not left, "исполнитель", "в архиве нет пустых заглушек песочницы",
+            f"осталось: {', '.join(left)}" if left else f"убрано strong-role: {len((out or {}).get('stubs_removed') or [])}")
+    finally:
+        stop.set()
+        set_test_flag(False)
+
+
 def write_report(mode: str, started: float) -> int:
     ST.mkdir(parents=True, exist_ok=True)
     sha = (SRC / ".strong-commit").read_text().strip() if (SRC / ".strong-commit").exists() else "?"
@@ -1388,6 +1512,15 @@ def main() -> int:
         except Exception as e:
             row(False, "M6", "сбой", f"{type(e).__name__}: {str(e)[:200]}")
         return write_report(mode, started)
+    if mode in ("task", "exec-check"):
+        started = time.time()
+        arg = sys.argv[2] if len(sys.argv) > 2 else ""
+        name = f"task-{arg}" if mode == "task" and re.fullmatch(r"T-\d{4}", arg) else mode
+        try:
+            task_facts(arg) if mode == "task" else exec_check()
+        except Exception as e:
+            row(False, "самопроверка", "сбой", f"{type(e).__name__}: {str(e)[:200]}")
+        return write_report(name, started)
     if mode == "b2":
         started = time.time()
         task = "нет-задачи"

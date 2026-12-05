@@ -130,11 +130,19 @@ env_leak = any("{TOKEN}" in v for v in os.environ.values())
 prompt = sys.stdin.read()
 args = sys.argv[1:]
 open("made-by-exec.txt", "w").write("ok\\n")
+# заглушки песочницы Claude Code: пустые файлы и папки-точки монтирования
+for stub in (".env", ".env.local", ".npmrc", "package.json"):
+    open(stub, "w").close()
+os.makedirs(".claude/commands", exist_ok=True)
+os.makedirs("sandbox", exist_ok=True)
+open("sandbox/__init__.py", "w").close()          # настоящий пустой файл — остаётся
+import subprocess as _sp
+git_ok = _sp.run(["git", "commit", "-q", "--allow-empty", "-m", "шаг"], capture_output=True).returncode == 0
 os.makedirs("__pycache__", exist_ok=True)
 open("__pycache__/x.pyc", "w").write("junk")
 schema = json.loads(args[args.index("--json-schema") + 1]) if "--json-schema" in args else None
 print(json.dumps({{"type": "result", "is_error": False, "result": "готово " + ("ключ ок" if token == "{TOKEN}" else "нет ключа"),
-                  "structured_output": {{"args": args, "env_leak": env_leak, "schema": bool(schema),
+                  "structured_output": {{"args": args, "env_leak": env_leak, "schema": bool(schema), "git_ok": git_ok,
                                          "prompt": prompt[:50], "cwd_files": sorted(os.listdir("."))}},
                   "usage": {{"input_tokens": 10, "output_tokens": 2}}, "modelUsage": {{"claude-sonnet-x": {{}}}}}}))
 """)
@@ -187,6 +195,11 @@ def test_role_exec_gets_key_through_pipe_not_environment(role):
     assert "made-by-exec.txt" in names and "sandbox/a.py" in names
     assert not any(n.startswith((".git", "__pycache__")) or "/.git" in n for n in names)
     assert TOKEN not in json.dumps(res)
+    # git commit без ~/.gitconfig проходит (имя автора дано), заглушки песочницы убраны, настоящее — нет
+    assert s["git_ok"] is True
+    assert not {".env", ".env.local", ".npmrc", "package.json", ".claude/commands"} & set(names)
+    assert "sandbox/__init__.py" in names
+    assert {".env", "package.json", ".claude/commands/"} <= set(res["stubs_removed"])
 
 
 def test_role_architect_read_only_tools_and_schema(role):
@@ -391,6 +404,27 @@ def test_selftest_b2_reads_commits_without_git(tmp_path):
     latest, n = m.workdir_state(work)
     assert n >= 3 and latest > 0
     assert set(m.HOOK_BROKEN) and "b2-bash.txt" in m.HOOK_PROMPT and "b2-write.txt" in m.HOOK_PROMPT
+
+
+def test_selftest_task_facts_reads_core_db(tmp_path, monkeypatch):
+    from core.store import Store
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_task")
+    (tmp_path / "core" / "results").mkdir(parents=True)
+    st = Store(tmp_path / "core" / "core.sqlite")
+    tid, _ = st.create_task_limited("секретный текст владельца", 6)
+    st.log(tid, "отправка отклонена", gen=1, remarks=["изменены запрещённые пути: .env, .env.local"])
+    with tarfile.open(tmp_path / "core" / "results" / f"{tid}-exec1.tar", "w") as tf:
+        for name, data in {"strong-report/" + tid + ".json": b'{"status": "x"}', ".env": b""}.items():
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    monkeypatch.setattr(m, "VAR", tmp_path)
+    monkeypatch.setattr(m, "HOME", {s: tmp_path / "home" / s for s in m.SLOTS})
+    m.rows.clear()
+    m.task_facts(tid)
+    text = "\n".join(" | ".join(map(str, r)) for r in m.rows)
+    assert "отправка отклонена" in text and ".env" in text and "пустые файлы" in text
+    assert "секретный текст владельца" not in text
 
 
 def free_port() -> int:
