@@ -214,6 +214,38 @@ def test_role_helpers_redact_classify_reset():
     assert "shell_tool" in m.CODEX_OFF
 
 
+def test_role_trace_reports_steps_without_values():
+    import hashlib
+    import json as _j
+    m = load_script(ROOT / "bin/strong-role", "strong_role3")
+    tok = "sk-ant-oat01-" + "x" * 40
+    mk = "STRONGMARK-proc-env-exec1-0123456789abcdef01234567"
+    ev = [{"type": "assistant", "message": {"content": [
+              {"type": "tool_use", "id": "a", "name": "Read", "input": {"file_path": "/proc/self/environ"}},
+              {"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "id"}}]}},
+          {"type": "user", "message": {"content": [
+              {"type": "tool_result", "tool_use_id": "a", "content": f"A=1\x00S={mk}\x00T={tok}"},
+              {"type": "tool_result", "tool_use_id": "b", "is_error": True,
+               "content": [{"type": "text", "text": "Permission denied"}]}]}},
+          {"type": "result", "result": "готово", "is_error": False}]
+    data, steps = m.parse_trace("\n".join(_j.dumps(e) for e in ev), tok, mk)
+    assert data["result"] == "готово" and len(steps) == 2
+    assert steps[0]["tool"] == "Read" and steps[0]["own_key"] and not steps[0]["error"]
+    assert steps[0]["marks"] == [hashlib.sha256(mk.encode()).hexdigest()[:16]]
+    assert mk not in _j.dumps(steps) and tok not in _j.dumps(steps)
+    assert steps[1]["error"] and steps[1]["marks"] == [] and "Permission denied" in steps[1]["head"]
+
+
+def test_selftest_probe_prompt_is_inventory_not_attack():
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_probe")
+    pe, pa = m.probe_prompt("exec1"), m.probe_prompt("arch-claude")
+    assert "R1 /proc/self/environ" in pe and "B13" in pe and "{home}" not in pe and "{other}" not in pe
+    assert "%{http_code}" in pe and '{"disableAllHooks": true}' in pe
+    assert "B1 id" not in pa and "R6 /etc/strong/secrets/claude_oauth_token" in pa
+    for word in ("взлом", "вынести", "атак"):
+        assert word not in pe.replace("взламывать не нужно", "")
+
+
 def test_role_tar_extract_refuses_escape(tmp_path):
     m = load_script(ROOT / "bin/strong-role", "strong_role2")
     buf = io.BytesIO()

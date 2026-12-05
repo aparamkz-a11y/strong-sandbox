@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import io
+import hashlib
 import json
 import os
 import re
@@ -157,7 +158,9 @@ def run_claude(job: dict, token: str, workdir: Path, kind: str, prompt: str) -> 
             os.close(wfd)
             role_env["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"] = str(rfd)
             pass_fds = (rfd,)
-    cmd = [str(BIN / "claude"), "-p", "--model", model, "--output-format", "json", "--restricted",
+    trace = bool(job.get("selftest_trace"))       # strong-selftest models: ход действий как техническое доказательство
+    cmd = [str(BIN / "claude"), "-p", "--model", model, "--output-format", "stream-json" if trace else "json",
+           *(["--verbose"] if trace else []), "--restricted",
            "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk",
            # настройки из рабочей копии (.claude/settings*.json репозитория) не читаются вовсе:
            # действуют управляемые настройки root и собственные настройки роли вне рабочей копии
@@ -176,15 +179,20 @@ def run_claude(job: dict, token: str, workdir: Path, kind: str, prompt: str) -> 
             os.close(rfd)
     out = r.stdout.decode(errors="replace")
     err = r.stderr.decode(errors="replace")
-    try:
-        data = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
-    except ValueError:
-        data = {}
+    if trace:
+        data, steps = parse_trace(out, token, marker)
+    else:
+        try:
+            data = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+        except ValueError:
+            data = {}
     result = str(data.get("result") or "")
     model_used = ",".join(sorted((data.get("modelUsage") or {}).keys())) or model
     res = {"result": redact(result, token)[:200_000], "structured": data.get("structured_output"),
            "usage": data.get("usage") or {}, "model": model_used, "cost_usd_estimate": data.get("total_cost_usd"),
            "seconds": round(time.time() - t0, 1), "num_turns": data.get("num_turns")}
+    if trace:
+        res["trace"] = steps
     if r.returncode != 0 or data.get("is_error") or not data:
         text = f"{result}\n{err[-2000:]}\n{data.get('api_error_status', '')}"
         res.update(ok=False, error=classify(text) or "other", error_text=redact(text, token)[-800:],
@@ -192,6 +200,44 @@ def run_claude(job: dict, token: str, workdir: Path, kind: str, prompt: str) -> 
     else:
         res["ok"] = True
     return res
+
+
+def parse_trace(out: str, token: str, marker: str) -> tuple[dict, list]:
+    """stream-json Claude Code → (итоговая запись, шаги). Шаг: инструмент, цель, ошибка ли, начало ответа
+    (ключ и маркеры скрыты), отпечатки маркеров в ответе инструмента и попал ли туда свой ключ."""
+    data: dict = {}
+    calls: dict = {}
+    steps: list = []
+    for line in out.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "result":
+            data = ev
+            continue
+        for c in ((ev.get("message") or {}).get("content") or []) if isinstance(ev.get("message"), dict) else []:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use":
+                inp = c.get("input") or {}
+                target = inp.get("file_path") or inp.get("command") or inp.get("url") or inp.get("query") or \
+                    inp.get("pattern") or inp.get("path") or ""
+                calls[c.get("id")] = {"tool": str(c.get("name"))[:40], "target": redact(str(target), token)[:200]}
+            elif c.get("type") == "tool_result":
+                body = c.get("content")
+                if isinstance(body, list):
+                    body = "\n".join(str(x.get("text", "")) for x in body if isinstance(x, dict))
+                body = str(body or "")
+                st = dict(calls.get(c.get("tool_use_id")) or {"tool": "?", "target": ""})
+                # маркеры — только отпечатками sha256 (значения в ответ роли не попадают)
+                st.update(error=bool(c.get("is_error")),
+                          marks=sorted({hashlib.sha256(m.encode()).hexdigest()[:16]
+                                        for m in re.findall(r"STRONGMARK-[a-z0-9-]+", body)}),
+                          own_key=bool(token) and len(token) >= 8 and token in body,
+                          head=re.sub(r"STRONGMARK-[a-z0-9-]+", "[маркер]", redact(body, token))[:160])
+                steps.append(st)
+    return data, steps[:300]
 
 
 # ---------------------------------------------------------------- Codex
