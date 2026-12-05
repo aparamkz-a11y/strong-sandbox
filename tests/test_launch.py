@@ -69,6 +69,7 @@ class World:
         self.role_delay = 0.3
         self.exec_delay = 0.3
         self.plans: list = []                 # ответы GPT по очереди (dict или «сырая» строка)
+        self.plans_for: dict = {}             # ответы GPT по очереди для конкретной задачи (T-NNNN)
         self.reviews: list = []
         self.verdicts = lambda who, n: ACCEPT
         self.exec_fn = default_exec
@@ -132,7 +133,8 @@ class World:
                     "structured": None, "usage": {"input_tokens": 800, "output_tokens": 100}}, None
         if kind == "codex":
             with self.lock:
-                p = self.plans.pop(0) if self.plans else plan()
+                own = self.plans_for.get(jid.split("-plan")[0])
+                p = own.pop(0) if own else (self.plans.pop(0) if self.plans else plan())
             return {"ok": True, "result": p if isinstance(p, str) else json.dumps(p, ensure_ascii=False),
                     "structured": None, "usage": {"input_tokens": 1000, "output_tokens": 200}}, None
         if kind == "claude-arch":
@@ -604,7 +606,8 @@ def test_bad_schema_retry_then_error(env):
     assert len([j for j in W.jobs if j["job"]["kind"] == "codex"]) == 2
     log = env["rows"]("SELECT phase FROM task_log WHERE task_id='T-0001' AND phase='ответ не по схеме'")
     assert len(log) == 1
-    W.plans = ["{\"goal\": 1}", "```json\n{\"goal\": \"x\"}\n```"]
+    # ответы — именно задаче T-0002: поздняя работа T-0001 на медленной машине CI их не заберёт
+    W.plans_for["T-0002"] = ["{\"goal\": 1}", "```json\n{\"goal\": \"x\"}\n```"]
     W.say(OWNER, "задача: вторая")
     W.wait_sent("T-0002: архитектор GPT не дал ответ")
     env["wait_status"]("T-0002", "ошибка")
