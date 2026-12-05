@@ -695,6 +695,8 @@ def step_status_text() -> str:
     lines = [f"Режим: {'СТОП' if is_stopped() else 'работа'}. Сегодня: задач {store.used('tasks')} из "
              f"{S.MAX_TASKS_PER_DAY}, запусков {store.used('fires')} из {S.MAX_FIRES_PER_DAY}, "
              f"обращений к модели {store.used('model_calls')} из {S.MAX_MODEL_CALLS_PER_DAY}."]
+    if S.MODE == "launch":   # ЗАПУСК-1: отдельный потолок обращений к архитекторам
+        lines[0] += f" Архитекторы: {store.used('arch_calls')} из {S.MAX_ARCH_CALLS_PER_DAY}."
     for t in store.tasks(5):
         lines.append(f"{t['id']} — {t['status']}" + (f" — {t['pr_url']}" if t.get("pr_url") else ""))
     return "\n".join(lines)

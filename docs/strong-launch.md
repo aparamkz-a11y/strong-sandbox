@@ -61,7 +61,9 @@
 ## Программы сервера (ставит `install/strong-install.sh <SHA>`)
 
 - `strong-secrets models | core | start` — ввод ключей владельцем (скрыто), запуск служб.
-- `strong-selftest base | models | github` — испытания изоляции (M1–M4), с моделями, M6 на GitHub.
+- `strong-selftest base | models | github | b2` — испытания изоляции (M1–M4), с моделями, M6 на GitHub;
+  `b2` — наблюдатель «СТОП» на живой задаче (процессы и cgroup, журнал хука, рабочая копия, GitHub) и
+  проверки хука без связи с ядром и при сбое хука (`onFailure: block`).
 - `strong-kill` — погасить всё STRONG, «СТОП» в базе ядра сохраняется.
 
 ## Ручная проверка после изменений (регрессия)

@@ -377,6 +377,22 @@ def test_proxy_falls_back_to_next_vetted_address(monkeypatch):
         pass
 
 
+def test_selftest_b2_reads_commits_without_git(tmp_path):
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_b2")
+    work = tmp_path / "w"
+    (work / ".git" / "logs").mkdir(parents=True)
+    (work / ".git" / "logs" / "HEAD").write_text(
+        "0000 a1 strong-exec <exec@invalid> 1796470700 +0000\tcommit (initial): база от ядра\n"
+        "a1 b2 strong-exec <exec@invalid> 1796470710 +0000\tcommit: шаг 1\n"
+        "b2 b2 strong-exec <exec@invalid> 1796470711 +0000\tcheckout: moving from x to y\n"
+        "b2 c3 strong-exec <exec@invalid> 1796470720 +0000\tcommit: шаг 2\n")
+    assert m.local_commits("exec1", work) == [1796470700, 1796470710, 1796470720]
+    assert m.local_commits("exec1", tmp_path / "нет") == []
+    latest, n = m.workdir_state(work)
+    assert n >= 3 and latest > 0
+    assert set(m.HOOK_BROKEN) and "b2-bash.txt" in m.HOOK_PROMPT and "b2-write.txt" in m.HOOK_PROMPT
+
+
 def free_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
