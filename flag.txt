@@ -1,0 +1,3 @@
+STRONG-FLAG v2
+{"exp":1796488595,"iat":1796488475,"repo":"aparamkz-a11y/strong-sandbox","seq":463,"state":"STOP","tasks":{}}
+tWJEXoXtX8VOf4TKHYFC90aSaIIhjY1Ql0TRX1JML79cQWgNJgGQWJGHS8CSno+MF1uCQ4zkwLgixJDUuThCDw==
