@@ -346,6 +346,11 @@ def test_units_hardened_and_stop_kills_cgroup():
             assert line in t, (u, line)
         assert "IPAddressDeny=any" in t or "PrivateNetwork=yes" in t
         assert "LoadCredential" not in t                       # ключи GitHub/Telegram — только у ядра
+    for u in ("strong-exec@.service", "strong-arch-claude.service"):     # песочнице bwrap нужен свой /proc
+        t = (sd / u).read_text()
+        for line in ("ProtectHostname=yes", "ProtectKernelTunables=yes", "ProtectKernelLogs=yes",
+                     "RestrictNamespaces=yes"):
+            assert line not in t, (u, line)
     exec_unit = (sd / "strong-exec@.service").read_text()
     assert "StandardInput=file:/etc/strong/secrets/claude_oauth_token" in exec_unit
     assert "BindReadOnlyPaths=/opt/strong/etc/claude-exec:/etc/claude-code" in exec_unit

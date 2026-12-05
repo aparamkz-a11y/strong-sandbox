@@ -28,9 +28,10 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
 ProtectClock=yes
-ProtectHostname=yes
 ProtectKernelModules=yes
 UMask=0027
+# Без ProtectHostname/ProtectKernelTunables/ProtectKernelLogs: они накрывают части /proc,
+# и ядро не даёт песочнице Claude Code (bwrap) смонтировать свой /proc.
 InaccessiblePaths=-/etc/strong/secrets -/var/lib/strong/core -/home -/root
 IPAddressDeny=any
 IPAddressAllow=localhost

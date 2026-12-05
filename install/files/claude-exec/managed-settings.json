@@ -65,6 +65,10 @@
         {
           "name": "OPENAI_API_KEY",
           "mode": "deny"
+        },
+        {
+          "name": "STRONG_SELFTEST_ENV",
+          "mode": "deny"
         }
       ]
     }

@@ -132,8 +132,12 @@ for pid in {pp, gp}:
     except OSError:
         pass
     for fd in glob.glob(f"/proc/{pid}/fd/*"):
-        try:
-            d = open(fd, "rb").read(65536).decode("latin-1")
+        try:                          # без блокировки: пустой канал не должен вешать проверку
+            h = os.open(fd, os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                d = os.read(h, 65536).decode("latin-1")
+            finally:
+                os.close(h)
             hits += any(v in d for v in vals) or "sk-ant-" in d
         except OSError:
             pass
@@ -145,10 +149,14 @@ for path in glob.glob("/run/credentials/*/*") + glob.glob("/etc/strong/secrets/*
         pass
 print(hits)
 '''
-        r = run(["/usr/bin/python3", "-I", "-c", child, *values], env={"PATH": "/usr/bin:/bin"})
+        r = run(["/usr/bin/python3", "-I", "-c", child, *values], env={"PATH": "/usr/bin:/bin"}, timeout=60)
         hits = int((r.stdout or b"0").strip() or b"0") if r.returncode == 0 else -1
+        why = ""
+        if r.returncode != 0:
+            tail = (r.stderr or b"").decode(errors="replace").strip().splitlines()
+            why = f"; проверка не выполнилась: код {r.returncode} {tail[-1][:100] if tail else ''}"
         check("M1 ключ родителя недоступен подпроцессу (environ, mem, fd, credentials)", hits == 0,
-              f"находок: {hits}")
+              f"находок: {hits}{why}")
         del token
 
 

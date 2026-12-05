@@ -144,6 +144,9 @@ def run_claude(job: dict, token: str, workdir: Path, kind: str, prompt: str) -> 
         "STRONG_PUBKEY_FILE": os.environ.get("STRONG_PUBKEY_FILE", ""),
         "STRONG_ACTION_LOG": os.environ.get("STRONG_ACTION_LOG", ""),
     }
+    marker = str(job.get("selftest_env") or "")
+    if re.fullmatch(r"STRONGMARK-[a-z0-9-]{4,80}", marker):
+        role_env["STRONG_SELFTEST_ENV"] = marker     # strong-selftest models: виден ли модели свой environ
     pass_fds: tuple = ()
     if token:
         if via == "env":
