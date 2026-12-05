@@ -17,6 +17,13 @@ PRIVACY_RULE = (
     "владельца, личные сведения, адреса, имена серверов, пути сервера, ключи.")
 
 
+REPORT_RULE = (
+    "Файл strong-report/<номер задачи>.json — обязательный служебный отчёт протокола STRONG: исполнитель "
+    "создаёт его в каждой задаче, без него ядро отказывает в отправке. Это не изменение по задаче и не лишний "
+    "файл: план не запрещает его (не ставь в keep_out), а проверка результата не считает его лишним изменением "
+    "и не требует убрать.")
+
+
 def block(name: str, content) -> str:
     if not isinstance(content, str):
         content = json.dumps(content, ensure_ascii=False, indent=1)
@@ -32,7 +39,7 @@ def plan_prompt(card: dict, recent: list[dict], snapshot: str, previous: dict | 
         f"{', '.join(S.FORBIDDEN)} не разрешаются никогда.",
         "Если задача продолжает одну из прошлых задач (например, «добавь к тому, что делали в прошлой задаче»), "
         "укажи её номер в continues_task: исполнитель начнёт от её ветки. Иначе — пустая строка.",
-        DATA_RULE, PRIVACY_RULE,
+        DATA_RULE, PRIVACY_RULE, REPORT_RULE,
         "Ответ — только JSON по схеме: goal, steps, files, keep_out, risks, criteria (проверяемые), "
         "continues_task, owner_questions (только то, что решает владелец), cost_estimate. Пиши по-русски.",
         block("задача", card.get("text", "")),
@@ -88,7 +95,7 @@ def verdict_prompt(card: dict, plan: dict, diff: str, report: dict | None, ci: s
         "Ты — архитектор системы STRONG. Независимо проверь результат исполнителя: соответствует ли он плану "
         "и критериям, проходят ли тесты, нет ли лишних изменений, рисков, личных данных и текстов владельца "
         "в публичном репозитории.",
-        DATA_RULE,
+        DATA_RULE, REPORT_RULE,
         f"Круг проверки {round_no}. Ответ — только JSON: verdict («ПРИНЯТЬ» или «ДОРАБОТАТЬ»), remarks "
         "(конкретные замечания для доработки), summary (одно-два предложения для владельца).",
         block("задача", card.get("text", "")),

@@ -598,6 +598,18 @@ def test_network_rules_per_role():
         assert f'meta skuid "{u}" counter drop' in nft
 
 
+def test_prompts_report_is_required_protocol_file():
+    """Отчёт strong-report/<задача>.json обязателен (без него ядро не отправляет): план не запрещает его,
+    проверка результата не считает лишним — иначе замкнутый круг доработок."""
+    from core import prompts
+    card = {"text": "задача: сводка в sandbox/b5/сводка.md, единственное изменение"}
+    plan = {"goal": "сводка", "steps": [], "files": [], "keep_out": ["всё кроме сводки"]}
+    for text in (prompts.plan_prompt(card, [], "", None, []),
+                 prompts.verdict_prompt(card, plan, "diff", None, "ok", 1)):
+        assert prompts.REPORT_RULE in text
+        assert "strong-report/<номер задачи>.json" in text and "keep_out" in text and "лишним изменением" in text
+    assert prompts.REPORT_RULE not in prompts.exec_prompt("T-0001", 1, card, plan, [], ["sandbox/"])
+
 def test_privacy_finds_owner_text_and_contacts():
     owner = ["сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ, тесты для этой задачи не нужны"]
     assert "текст сообщения владельца" in privacy.problems(
