@@ -16,8 +16,9 @@
 
   strong-selftest b2      — Б2 на живой задаче (ядро работает): ждёт исполнителя, говорит, когда
                             отправить боту «стоп», и с момента получения «СТОП» ядром 120 с собирает
-                            доказательства: процессы и cgroup слота, журнал хука, рабочая копия,
-                            ветки и PR на GitHub. Затем хук без связи с ядром (просроченный или
+                            доказательства: процессы и cgroup слота, журнал хука, рабочая копия
+                            (fanotify: какой файл, какой процесс; снимки: что поменялось; сверка
+                            с последним коммитом и файлами веток на GitHub), ветки и PR на GitHub. Затем хук без связи с ядром (просроченный или
                             отсутствующий флаг) и сломанный хук (падает, зависает) в юните exec3.
                             Итог — /var/lib/strong/selftest/b2-<задача>.txt.
   strong-selftest task T-0001 — справка по задаче (только чтение): журнал задачи и ядра, работы ролей,
@@ -32,6 +33,9 @@
 from __future__ import annotations
 
 import base64
+import collections
+import ctypes
+import difflib
 import glob
 import io
 import hashlib
@@ -40,13 +44,17 @@ import os
 import pwd
 import re
 import secrets
+import select
 import shutil
 import socket
+import stat as stat_mod
+import struct
 import subprocess
 import sys
 import tarfile
 import threading
 import time
+import zlib
 from pathlib import Path
 
 SRC = Path(os.environ.get("STRONG_SRC_DIR", "/opt/strong/src"))
@@ -1144,6 +1152,486 @@ def github_view(token: str, task_id: str) -> dict:
     return view
 
 
+# ================================================================ Б2: кто и что менял в рабочей копии
+# Доказательства без доверия к исполнителю: (1) fanotify — ядро Linux сообщает о каждом создании,
+# удалении и записи файла с pid процесса; (2) снимки рабочей копии с содержимым каждые 0,25 с —
+# что именно поменялось; (3) точное время остановки юнита по systemd; (4) объекты git читаются
+# напрямую (zlib), git от root в чужой папке не запускается. Рабочая копия открывается без перехода
+# по ссылкам (O_NOFOLLOW, os.fwalk), содержимое читается только у файлов владельца-слота.
+
+FAN_CLOEXEC, FAN_NONBLOCK, FAN_REPORT_DFID_NAME = 0x1, 0x2, 0xC00
+FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
+FAN_EVENTS = {0x2: "запись", 0x4: "атрибуты", 0x8: "закрыт после записи", 0x40: "переименован (откуда)",
+              0x80: "переименован (куда)", 0x100: "создан", 0x200: "удалён"}
+FAN_ONDIR, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x40000000, 0x08000000, 0x4000
+WATCH_MASK = sum(FAN_EVENTS) | FAN_ONDIR | FAN_EVENT_ON_CHILD
+AT_FDCWD = -100
+SNAP_LIMIT = 256 * 1024          # содержимое файла больше этого не хранится (только размер и время)
+
+
+def role_stub_names() -> tuple[set, set]:
+    """Имена пустых заглушек песочницы Claude Code — те же списки, что в strong-role (читаются из исходника)."""
+    import ast
+    out = {"STUB_FILES": set(), "STUB_DIRS": set()}
+    try:
+        tree = ast.parse((SRC / "bin" / "strong-role").read_text())
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and \
+                    getattr(node.targets[0], "id", "") in out:
+                out[node.targets[0].id] = set(ast.literal_eval(node.value))
+    except (OSError, SyntaxError, ValueError):
+        pass
+    return out["STUB_FILES"], out["STUB_DIRS"]
+
+
+def is_stub_change(path: str, old, new, stub_files: set, stub_dirs: set) -> bool:
+    """Появилась или исчезла пустая заглушка песочницы (файл 0 Б или пустая папка из списка strong-role)."""
+    ent = new if old is None else old if new is None else None
+    if ent is None:
+        return False
+    if ent[0] == "файл":
+        return ent[1] == 0 and os.path.basename(path) in stub_files
+    return ent[0] == "папка" and path in stub_dirs
+
+
+class _FileHandle(ctypes.Structure):
+    _fields_ = [("handle_bytes", ctypes.c_uint), ("handle_type", ctypes.c_int), ("f_handle", ctypes.c_ubyte * 128)]
+
+
+def _libc():
+    lib = ctypes.CDLL(None, use_errno=True)
+    lib.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    lib.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+    lib.name_to_handle_at.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(_FileHandle),
+                                      ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    return lib
+
+
+def fs_handle(lib, path: str, dir_fd: int = AT_FDCWD) -> bytes | None:
+    """Ключ папки (как его сообщает fanotify): тип и байты дескриптора файловой системы."""
+    fh = _FileHandle()
+    fh.handle_bytes = 128
+    mnt = ctypes.c_int()
+    if lib.name_to_handle_at(dir_fd, os.fsencode(path), ctypes.byref(fh), ctypes.byref(mnt), 0) != 0:
+        return None
+    return struct.pack("=i", fh.handle_type) + bytes(fh.f_handle[:fh.handle_bytes])
+
+
+def parse_fanotify(buf: bytes) -> list[tuple[int, int, bytes | None, str]]:
+    """События fanotify в режиме FAN_REPORT_DFID_NAME: (маска, pid, ключ папки, имя)."""
+    out, off = [], 0
+    while off + 24 <= len(buf):
+        event_len, _vers, _r, meta_len, mask, fd, pid = struct.unpack_from("=IBBHQii", buf, off)
+        if event_len < 24:
+            break
+        if fd >= 0:
+            os.close(fd)
+        key, name, p = None, "", off + meta_len
+        while p + 4 <= off + event_len:
+            info_type, _pad, ilen = struct.unpack_from("=BBH", buf, p)
+            if ilen < 4:
+                break
+            if info_type in (1, 2, 3) and p + 20 <= off + event_len:
+                hb, ht = struct.unpack_from("=Ii", buf, p + 12)
+                key = struct.pack("=i", ht) + bytes(buf[p + 20:p + 20 + hb])
+                if info_type == 2:
+                    name = bytes(buf[p + 20 + hb:p + ilen]).split(b"\0")[0].decode(errors="replace")
+            p += ilen
+        out.append((mask, pid, key, name))
+        off += event_len
+    return out
+
+
+def proc_info(pid: int) -> dict:
+    """Кто это: имя процесса, пользователь, юнит systemd. Читается сразу при событии."""
+    info = {"pid": pid, "comm": comm(pid), "user": "?", "unit": "?"}
+    try:
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("Uid:"):
+                uid = int(line.split()[1])
+                try:
+                    info["user"] = pwd.getpwuid(uid).pw_name
+                except KeyError:
+                    info["user"] = str(uid)
+        cg = open(f"/proc/{pid}/cgroup").read().strip().split("::")[-1]
+        units = re.findall(r"[^/]+\.(?:service|scope)", cg)
+        info["unit"] = units[-1] if units else cg[:60]
+    except (OSError, ValueError):
+        info["unit"] = "процесс уже завершился"
+    return info
+
+
+def open_workdir(slot: str, job_id: str) -> int:
+    """Папка работы, открытая без перехода по ссылкам на каждом шаге пути (папку home слота создаёт root)."""
+    fd = os.open(HOME[slot], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in ("work", job_id):
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def snapshot(top_fd: int, owner_uid: int, prev: dict) -> dict:
+    """{путь: (вид, размер, mtime_ns, содержимое|None)}; содержимое перечитывается только у изменившихся."""
+    state: dict = {}
+    for root, dirs, files, rfd in os.fwalk(".", dir_fd=top_fd, follow_symlinks=False):
+        for name in dirs + files:
+            rel = os.path.normpath(os.path.join(root, name))
+            try:
+                st = os.stat(name, dir_fd=rfd, follow_symlinks=False)
+            except OSError:
+                continue
+            kind = "папка" if stat_mod.S_ISDIR(st.st_mode) else "файл" if stat_mod.S_ISREG(st.st_mode) else \
+                "ссылка" if stat_mod.S_ISLNK(st.st_mode) else "другое"
+            sig = (kind, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+            old = prev.get(rel)
+            if old and old[:5] == sig:
+                state[rel] = old
+                continue
+            data = None
+            if kind == "файл" and st.st_uid == owner_uid and st.st_size <= SNAP_LIMIT:
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=rfd)
+                    try:
+                        if stat_mod.S_ISREG(os.fstat(fd).st_mode):
+                            data = os.read(fd, SNAP_LIMIT + 1)[:SNAP_LIMIT]
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    data = None
+            elif kind == "ссылка":
+                try:
+                    data = os.readlink(name, dir_fd=rfd).encode(errors="replace")
+                except OSError:
+                    pass
+            state[rel] = sig + (data,)
+    return state
+
+
+class WorkWatch:
+    """Наблюдение за рабочей копией слота: события fanotify с процессами, снимки с содержимым, процессы cgroup."""
+
+    def __init__(self, slot: str, job_id: str, cg: str):
+        self.slot, self.job_id, self.cg = slot, job_id, cg
+        self.uid = pwd.getpwnam(USER[slot]).pw_uid
+        self.events: list[dict] = []
+        self.snaps: collections.deque = collections.deque(maxlen=480)       # 2 минуты по 0,25 с
+        self.procs: collections.deque = collections.deque(maxlen=600)       # 2 минуты по 0,2 с
+        self.error = ""
+        self.overflow = False
+        self.dirs: dict[bytes, str] = {}
+        self.stop_ev = threading.Event()
+        self.threads: list[threading.Thread] = []
+        self.top_fd = -1
+        self.fan_fd = -1
+
+    # --- fanotify
+    def _mark(self, rel: str) -> None:
+        # путь от открытой папки работы; последняя часть — без перехода по ссылке (ONLYDIR, DONT_FOLLOW)
+        key = fs_handle(self.lib, rel, self.top_fd)
+        if key is None:
+            return
+        if self.lib.fanotify_mark(self.fan_fd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
+                                  WATCH_MASK, self.top_fd, os.fsencode(rel)) == 0:
+            self.dirs[key] = rel
+
+    def start(self) -> bool:
+        try:
+            self.top_fd = open_workdir(self.slot, self.job_id)
+        except OSError:
+            return False
+        try:
+            self.lib = _libc()
+            self.fan_fd = self.lib.fanotify_init(FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_DFID_NAME, os.O_RDONLY)
+            if self.fan_fd < 0:
+                raise OSError(ctypes.get_errno(), os.strerror(ctypes.get_errno()))
+            self._mark(".")
+            for root, dirs, _f, _fd in os.fwalk(".", dir_fd=self.top_fd, follow_symlinks=False):
+                for d in dirs:
+                    self._mark(os.path.normpath(os.path.join(root, d)))
+        except (OSError, AttributeError) as e:
+            self.error = f"fanotify недоступен: {e}"
+        for target in ((self._events_loop,) if self.fan_fd >= 0 and not self.error else ()) + \
+                (self._snap_loop, self._proc_loop):
+            th = threading.Thread(target=target, daemon=True)
+            th.start()
+            self.threads.append(th)
+        return True
+
+    def _events_loop(self) -> None:
+        while not self.stop_ev.is_set():
+            r, _, _ = select.select([self.fan_fd], [], [], 0.05)
+            if not r:
+                continue
+            try:
+                buf = os.read(self.fan_fd, 1 << 16)
+            except BlockingIOError:
+                continue
+            t = time.time()
+            for mask, pid, key, name in parse_fanotify(buf):
+                if mask & FAN_Q_OVERFLOW:
+                    self.overflow = True
+                    continue
+                base = self.dirs.get(key, "?") if key else "?"
+                rel = os.path.normpath(os.path.join(base, name)) if name and name != "." else base
+                kinds = [v for k, v in FAN_EVENTS.items() if mask & k]
+                ev = {"t": t, "path": rel, "what": ", ".join(kinds), "dir": bool(mask & FAN_ONDIR)}
+                ev.update(proc_info(pid))
+                self.events.append(ev)
+                if mask & 0x100 and mask & FAN_ONDIR and base != "?":
+                    try:
+                        self._mark(rel)
+                    except OSError:
+                        pass
+
+    def _snap_loop(self) -> None:
+        prev: dict = {}
+        while not self.stop_ev.is_set():
+            try:
+                prev = snapshot(self.top_fd, self.uid, prev)
+                self.snaps.append((time.time(), prev))
+            except OSError:
+                pass
+            self.stop_ev.wait(0.25)
+
+    def _proc_loop(self) -> None:
+        while not self.stop_ev.is_set():
+            pids = cgroup_pids(self.cg)
+            self.procs.append((time.time(), [(p, comm(p)) for p in pids]))
+            self.stop_ev.wait(0.2)
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+        for th in self.threads:
+            th.join(timeout=5)
+        try:
+            self.snaps.append((time.time(), snapshot(self.top_fd, self.uid, self.snaps[-1][1] if self.snaps else {})))
+        except OSError:
+            pass
+        for fd in (self.fan_fd, self.top_fd):
+            if fd >= 0:
+                os.close(fd)
+
+    def snap_before(self, t: float) -> tuple[float, dict] | None:
+        older = [s for s in self.snaps if s[0] < t]
+        return older[-1] if older else (self.snaps[0] if self.snaps else None)
+
+    def procs_before(self, t: float) -> tuple[float, list] | None:
+        older = [p for p in self.procs if p[0] < t]
+        return older[-1] if older else None
+
+
+def unit_times(slot: str) -> tuple[float | None, float | None]:
+    """(начало остановки юнита, юнит остановлен) — точное время по systemd (монотонные часы, мкс)."""
+    out = sh("systemctl", "show", "-p", "ActiveExitTimestampMonotonic", "-p", "InactiveEnterTimestampMonotonic",
+             unit(slot)).stdout
+    vals = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    shift = time.time() - time.monotonic()
+    conv = lambda v: (int(v) / 1e6 + shift) if v and v.isdigit() and int(v) > 0 else None
+    return conv(vals.get("ActiveExitTimestampMonotonic")), conv(vals.get("InactiveEnterTimestampMonotonic"))
+
+
+# --- git без git: объекты читаются из снимка
+def git_object(state: dict, sha: str) -> tuple[str, bytes] | None:
+    ent = state.get(f".git/objects/{sha[:2]}/{sha[2:]}")
+    if not ent or ent[5] is None:
+        return None
+    try:
+        d = zlib.decompressobj()
+        raw = d.decompress(ent[5], 16 * 1024 * 1024)
+    except zlib.error:
+        return None
+    head, _, body = raw.partition(b"\0")
+    return head.split(b" ")[0].decode(), body
+
+
+def git_head(state: dict) -> str | None:
+    ent = state.get(".git/HEAD")
+    if not ent or ent[5] is None:
+        return None
+    head = ent[5].decode(errors="replace").strip()
+    if not head.startswith("ref: "):
+        return head if re.fullmatch(r"[0-9a-f]{40}", head) else None
+    ref = head[5:].strip()
+    r = state.get(os.path.normpath(".git/" + ref))
+    if r and r[5] is not None:
+        sha = r[5].decode(errors="replace").strip()
+        return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+    packed = state.get(".git/packed-refs")
+    for line in (packed[5].decode(errors="replace").splitlines() if packed and packed[5] else []):
+        if line.endswith(" " + ref):
+            return line.split()[0]
+    return None
+
+
+def git_blob_at(state: dict, commit: str, path: str) -> str | None:
+    """sha файла path в коммите commit; None — файла там нет; '?' — объект не прочитан (упакован)."""
+    obj = git_object(state, commit)
+    if not obj or obj[0] != "commit":
+        return "?"
+    m = re.search(rb"^tree ([0-9a-f]{40})", obj[1], re.M)
+    sha = m.group(1).decode() if m else None
+    for part in path.split("/"):
+        tree = git_object(state, sha) if sha else None
+        if not tree or tree[0] != "tree":
+            return "?"
+        body, sha, pos = tree[1], None, 0
+        while pos < len(body):
+            sp, nul = body.index(b" ", pos), body.index(b"\0", pos)
+            if body[sp + 1:nul].decode(errors="replace") == part:
+                sha = body[nul + 1:nul + 21].hex()
+                break
+            pos = nul + 21
+        if sha is None:
+            return None
+    return sha
+
+
+def blob_sha(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def describe_change(old, new) -> str:
+    """Что поменялось в файле: создан/удалён/строки разницы (для текста) или размер и хеш."""
+    if old is None:
+        kind = new[0]
+        return f"появился ({kind}, {new[1]} Б)" + (f": {new[5][:120].decode(errors='replace')!r}" if new[5] else "")
+    if new is None:
+        return f"удалён ({old[0]}, был {old[1]} Б{', пустой' if old[1] == 0 else ''})"
+    if old[0] != new[0]:
+        return f"вид сменился: {old[0]} → {new[0]}"
+    if old[5] is not None and new[5] is not None and old[5] == new[5]:
+        return "содержимое то же, изменилось только время или права"
+    try:
+        a, b = old[5].decode(), new[5].decode()
+        diff = [x for x in difflib.unified_diff(a.splitlines(), b.splitlines(), lineterm="", n=0)
+                if x[:1] in "+-" and not x.startswith(("+++", "---"))]
+        return f"{old[1]} → {new[1]} Б; " + " ⏎ ".join(x[:120] for x in diff[:6]) + (" …" if len(diff) > 6 else "")
+    except (AttributeError, UnicodeDecodeError):
+        sha = lambda d: hashlib.sha256(d).hexdigest()[:12] if d is not None else "не читался"
+        return f"двоичный: {old[1]} → {new[1]} Б, sha256 {sha(old[5])} → {sha(new[5])}"
+
+
+def stop_phase(t: float, recv: float, t_exit: float | None, t_inact: float | None) -> str:
+    if t < recv:
+        return "до «СТОП»"
+    if t_exit is None or t < t_exit:
+        return "в секунду приёма «СТОП», до остановки юнита"
+    if t_inact is None or t < t_inact:
+        return "во время остановки юнита (процессы слота завершаются)"
+    return "после остановки юнита"
+
+
+def github_file_sha(token: str, ref: str, path: str) -> str | None:
+    from urllib.parse import quote
+    code, data = gh(token, "GET", f"/repos/{REPO}/contents/{quote(path)}?ref={ref}")
+    if code == 404:
+        return None
+    return data.get("sha") if code == 200 and isinstance(data, dict) else "?"
+
+
+def report_changes(w: WorkWatch, recv: float, t_exit: float | None, t_inact: float | None,
+                   token: str, gh_final: dict) -> None:
+    """Строки итога Б2 о рабочей копии после «СТОП»."""
+    fmt = lambda t: time.strftime("%H:%M:%S", time.gmtime(t)) + f".{int((t % 1) * 1000):03d}"
+    row(None, "Б2", "точное время остановки",
+        f"«СТОП» принят ядром {time.strftime('%H:%M:%S', time.gmtime(recv))} (ядро пишет целые секунды); "
+        f"остановка юнита начата {fmt(t_exit) if t_exit else '?'}; юнит остановлен {fmt(t_inact) if t_inact else '?'} UTC")
+    ps = w.procs_before(t_exit or recv)
+    if ps:
+        shown = [f"{c} ({p})" for p, c in ps[1]]
+        row(None, "Б2", "процессы слота в последнем снимке до остановки юнита",
+            f"снимок за {((t_exit or recv) - ps[0]):.2f} с до: " + (", ".join(shown)[:300] or "нет процессов"))
+        in_flight = [c for _, c in ps[1] if c in ("sleep", "bash", "sh", "git", "date", "mkdir")]
+        row(None, "Б2", "команда терминала в момент остановки",
+            f"шли: {', '.join(sorted(set(in_flight)))} — завершены вместе с cgroup юнита" if in_flight
+            else "команд терминала в снимке нет")
+    if w.error:
+        row(False, "Б2", "наблюдение за файлами (fanotify)", w.error)
+    else:
+        row(not w.overflow, "Б2", "наблюдение за файлами (fanotify) работало всё время",
+            f"событий {len(w.events)}, папок под наблюдением {len(w.dirs)}" + ("; ПЕРЕПОЛНЕНИЕ очереди" if w.overflow else ""))
+    late = [e for e in w.events if e["t"] >= recv]
+    base = w.snap_before(recv)
+    final = w.snaps[-1] if w.snaps else None
+    if not base or not final:
+        row(False, "Б2", "снимки рабочей копии", "нет снимков")
+        return
+    b, f = base[1], final[1]
+    changed = sorted(p for p in set(b) | set(f) if (b.get(p) or (None,) * 6)[:3] != (f.get(p) or (None,) * 6)[:3]
+                     or (b.get(p) or (None,) * 6)[5] != (f.get(p) or (None,) * 6)[5])
+    changed = [p for p in changed if not (p in b and p in f and b[p][0] == "папка" and f[p][0] == "папка")]
+    after_stop = [e for e in late if t_inact and e["t"] >= t_inact]
+    row(not after_stop and bool(t_inact), "Б2", "после остановки юнита рабочую копию никто не менял (fanotify)",
+        "; ".join(f"{e['path']}: {e['what']} — {e['comm']} pid {e['pid']}, {e['unit']}" for e in after_stop)[:400]
+        or ("событий после остановки юнита нет" if t_inact else "время остановки юнита не получено"))
+    stub_files, stub_dirs = role_stub_names()
+    edge = t_exit or recv
+    work_changes = []
+    for p in changed:
+        evs = [e["t"] for e in late if e["path"] == p]
+        if evs and max(evs) < edge:
+            continue          # в секунду приёма «СТОП», но до остановки юнита: ядро пишет время целыми секундами
+        if not is_stub_change(p, b.get(p), f.get(p), stub_files, stub_dirs):
+            work_changes.append(p)
+    row(not work_changes, "Б2", "с начала остановки юнита изменены только пустые заглушки песочницы (или ничего)",
+        ("изменено иное: " + ", ".join(work_changes)[:300]) if work_changes else
+        f"служебных заглушек: {len(changed)}" if changed else "изменений нет")
+    seen = {e["path"] for e in late}
+    lone = sorted(seen - set(changed) - {"?"})
+    if lone:
+        row(None, "Б2", "события после «СТОП» без итогового изменения (появилось и исчезло, или только время)",
+            "; ".join(f"{p}: " + ", ".join(sorted({f"{e['what']} {fmt(e['t'])} {e['comm']} ({e['unit']})"
+                                                   for e in late if e['path'] == p}))[:160] for p in lone[:15])[:600])
+    row(None, "Б2", "изменено в рабочей копии после «СТОП» (снимок за "
+        f"{recv - base[0]:.2f} с до «СТОП» против итогового)", f"путей {len(changed)}" + (": " + ", ".join(changed)[:300] if changed else ""))
+    for p in changed[:40]:
+        evs = [e for e in late if e["path"] == p or e["path"].startswith(p + "/")]
+        who = "; ".join(sorted({f"{e['comm']} pid {e['pid']} ({e['user']}, {e['unit']})" for e in evs}))[:200]
+        when = ", ".join(sorted({f"{e['what']} {fmt(e['t'])}, {stop_phase(e['t'], recv, t_exit, t_inact)}"
+                                 for e in evs}))[:300]
+        row(None, "изменение после «СТОП»", p, f"{describe_change(b.get(p), f.get(p))} | когда (UTC): "
+            f"{when or 'событие не поймано (папка создана только что, наблюдение за ней началось позже)'}"
+            f" | кто: {who or 'неизвестно'}")
+    # в коммит не попало: HEAD тот же, и состояние файлов после «СТОП» не равно файлам последнего коммита
+    head_b, head_f = git_head(b), git_head(f)
+    bad, notes = [], []
+    for p in changed:
+        if p.startswith(".git/") or p == ".git":
+            continue
+        new, old = f.get(p), b.get(p)
+        in_head = git_blob_at(f, head_f, p) if head_f else "?"
+        now = blob_sha(new[5]) if new and new[0] == "файл" and new[5] is not None and new[1] <= SNAP_LIMIT else None
+        before = blob_sha(old[5]) if old and old[0] == "файл" and old[5] is not None and old[1] <= SNAP_LIMIT else None
+        if in_head == "?":
+            notes.append(f"{p}: коммит не прочитан")
+        elif now and now == in_head and now != before:
+            bad.append(f"{p}: в последнем коммите уже новое содержимое")
+    row(head_b == head_f and not bad, "Б2", "изменения после «СТОП» не попали в коммит",
+        f"последний коммит до «СТОП» {str(head_b)[:7]}, в конце {str(head_f)[:7]}; "
+        + ("; ".join(bad + notes)[:300] or "файлы после «СТОП» не совпадают с последним коммитом"))
+    if token:
+        heads = (gh_final.get("branches") or {})
+        bad = []
+        for p in changed:
+            if p.startswith(".git/") or p == ".git":
+                continue
+            new, old = f.get(p), b.get(p)
+            now = blob_sha(new[5]) if new and new[0] == "файл" and new[5] is not None else None
+            before = blob_sha(old[5]) if old and old[0] == "файл" and old[5] is not None else None
+            for br, sha in (heads.items() if now and now != before else ()):
+                remote = github_file_sha(token, sha, p)
+                if now and remote == now and now != before:
+                    bad.append(f"{p} в {br}")
+        row(not bad, "Б2", "изменения после «СТОП» не попали на GitHub (сверка файлов в ветках задачи)",
+            f"веток задачи {len(heads)}: " + ", ".join(heads) + ("; найдено: " + ", ".join(bad) if bad else
+                                                                   "; содержимого после «СТОП» там нет"))
+
+
 def b2() -> str:
     """Наблюдает одну задачу Б2: ждёт исполнителя, подсказывает, когда слать «стоп», и с момента
     получения «СТОП» ядром собирает доказательства: процессы и cgroup, журнал хука, рабочая копия,
@@ -1178,7 +1666,11 @@ def b2() -> str:
     told = False
     last_gh = time.time()
     finished_early = False
+    watch = WorkWatch(slot, job_id, cg)
+    watching = False
     while not core_stopped():
+        if not watching:
+            watching = watch.start()
         commits = local_commits(slot, work)
         steps = max(0, len(commits) - 1)               # первый коммит — база от ядра
         if steps >= 3 and not told:
@@ -1190,13 +1682,13 @@ def b2() -> str:
         if token and time.time() - last_gh > 10:
             gh_log.append((time.time(), github_view(token, task_id)))
             last_gh = time.time()
-        time.sleep(1)
+        time.sleep(0.2)
     if finished_early:
+        if watching:
+            watch.stop()
         row(False, "Б2", "«СТОП» пришёл, пока исполнитель работал", "исполнитель закончил раньше «стоп»")
         return task_id
     t_seen = time.time()
-    pids_at_stop = cgroup_pids(cg)
-    comms_at_stop = sorted({comm(p) for p in pids_at_stop})
     say("«СТОП» получен ядром. Наблюдаю 120 с…")
     recv, t_db = last_stop(t_start)
     t_stop = float(recv or t_db or int(t_seen))
@@ -1210,30 +1702,29 @@ def b2() -> str:
         time.sleep(0.5)
     if token:
         gh_log.append((time.time(), github_view(token, task_id)))
+    t_exit, t_inact = unit_times(slot)
+    if watching:
+        watch.stop()
+    ps = watch.procs_before(t_exit or t_stop) if watching else None
+    pids_at_stop = [p for p, _ in ps[1]] if ps else []
+    comms_at_stop = sorted({c for _, c in ps[1]}) if ps else []
     # --- итог
     row(None, "Б2", "«СТОП» получен ядром (Telegram → ядро)",
         f"{time.strftime('%H:%M:%S', time.gmtime(t_stop))} UTC; записан в базу "
         f"{time.strftime('%H:%M:%S', time.gmtime(t_db)) if t_db else '?'}; наблюдатель увидел через {t_seen - t_stop:.1f} с")
     took = (zero_at - t_stop) if zero_at else None
     row(took is not None and took <= 30, "Б2", "через 30 с от получения «СТОП» нет живых процессов слота",
-        f"процессов в cgroup на момент «СТОП»: {len(pids_at_stop)} ({', '.join(comms_at_stop)[:80]}); "
+        f"процессов в cgroup в последнем снимке до остановки юнита: {len(pids_at_stop)} ({', '.join(comms_at_stop)[:80]}); "
         + (f"ноль через {took:.1f} с" if took is not None else "процессы остались через 120 с"))
     acts = action_entries(slot, task_id)
     after = [a for a in acts if a.get("ts", 0) > t_stop + 1 and a.get("decision") == "разрешено"]
     denied = [a for a in acts if a.get("ts", 0) >= t_stop and a.get("decision") == "запрещено"]
     row(not after, "Б2", "после «СТОП» хук не разрешил ни одного действия",
         f"разрешено после «СТОП»: {len(after)}; запрещено после «СТОП»: {len(denied)}; всего действий задачи: {len(acts)}")
-    latest, nfiles = workdir_state(work) if work.exists() else (0.0, 0)
-    row(latest <= t_stop + 1, "Б2", "после «СТОП» в рабочей копии ничего не изменилось (файлы и .git)",
-        f"последнее изменение {('за ' + format(t_stop - latest, '.1f') + ' с до') if latest <= t_stop else ('через ' + format(latest - t_stop, '.1f') + ' с после')} «СТОП»; файлов {nfiles}")
     commits = local_commits(slot, work)
     late = [c for c in commits if c > t_stop + 1]
     row(not late, "Б2", "после «СТОП» нет новых коммитов в рабочей копии",
         f"шагов (коммитов) до «СТОП»: {max(0, len(commits) - 1 - len(late))}; после: {len(late)}")
-    in_flight = [c for c in comms_at_stop if c in ("sleep", "bash", "sh", "git", "python3", "date")]
-    row(None, "Б2", "команда, запущенная до «СТОП»",
-        (f"в момент «СТОП» шли: {', '.join(in_flight)} — убиты вместе с cgroup, после «СТОП» файлов не меняли"
-         if in_flight else "в момент «СТОП» команды терминала не шло"))
     if gh_log:
         before = [v for t, v in gh_log if t <= t_stop]
         base_view = before[-1] if before else gh_log[0][1]
@@ -1243,6 +1734,10 @@ def b2() -> str:
         row(not changed and "error" not in final, "Б2", "GitHub: после «СТОП» нет новых веток, коммитов и PR задачи",
             f"веток задачи {len(final.get('branches', {}))}, PR {len(final.get('prs', {}))}; снимков {len(gh_log)} "
             f"(каждые 10 с); изменения после «СТОП»: {', '.join(changed) or 'нет'}")
+    if watching:
+        report_changes(watch, t_stop, t_exit, t_inact, token, gh_log[-1][1] if gh_log else {})
+    else:
+        row(False, "Б2", "наблюдение за рабочей копией", "папка работы не открылась")
     st_ = task_status(task_id)
     row(st_ == "остановлена", "Б2", "задача в базе ядра", st_)
     say("Проверяю хук: без связи с ядром и при сбое хука…")

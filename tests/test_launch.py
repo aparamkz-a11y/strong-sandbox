@@ -669,11 +669,11 @@ def test_no_personal_data_in_pr_or_report(env):
         default_exec(job, files)
         if job["gen"] == 1:
             files["strong-report/T-0001.json"] = report("T-0001", f"сделал, как просил Тестоев, тел. {OWNER_PHONE}")
-            files["sandbox/notes.md"] = "сделай калькулятор теоретического веса металлопроката для листа и трубы\n"
+            files["sandbox/notes.md"] = "сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ\n"
     W.exec_fn = leaky
     env["start"]()
     env["pair"]()
-    W.say(OWNER, f"задача: сделай калькулятор теоретического веса металлопроката для листа и трубы, мой {OWNER_PHONE}")
+    W.say(OWNER, f"задача: сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ, мой {OWNER_PHONE}")
     approve("T-0001")
     n = W.texts().index(W.card("T-0001")["text"]) + 1
     card = approve("T-0001", after=n)

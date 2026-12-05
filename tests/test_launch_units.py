@@ -9,6 +9,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -406,6 +407,69 @@ def test_selftest_b2_reads_commits_without_git(tmp_path):
     assert set(m.HOOK_BROKEN) and "b2-bash.txt" in m.HOOK_PROMPT and "b2-write.txt" in m.HOOK_PROMPT
 
 
+def test_selftest_b2_watch_names_file_process_and_commit(tmp_path, monkeypatch):
+    """Наблюдатель Б2: какой файл изменился после «СТОП», что в нём поменялось, какой процесс, и что этого нет
+    ни в коммите, ни на GitHub. fanotify без root работает только для своих процессов — этого хватает для теста."""
+    import pwd as _pwd
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_watch")
+    work = tmp_path / "home" / "exec1" / "work" / "J1"
+    work.mkdir(parents=True)
+    def git(*args):
+        subprocess.run(["git", *args], check=True, capture_output=True)
+    ident = ["-c", "user.name=x", "-c", "user.email=x@invalid"]
+    git("init", "-q", str(work))
+    (work / "a.txt").write_text("один\n")
+    git("-C", str(work), *ident, "add", "-A")
+    git("-C", str(work), *ident, "commit", "-qm", "база")
+    monkeypatch.setattr(m, "HOME", {s: tmp_path / "home" / s for s in m.SLOTS})
+    monkeypatch.setattr(m, "USER", {**m.USER, "exec1": _pwd.getpwuid(os.getuid()).pw_name})
+    monkeypatch.setattr(m, "SRC", ROOT)
+    w = m.WorkWatch("exec1", "J1", "")
+    assert w.start()
+    time.sleep(0.6)
+    recv = time.time()
+    time.sleep(0.1)
+    (work / ".env").write_text("")                  # заглушка песочницы появилась и исчезла
+    (work / "a.txt").write_text("один\nдва\n")      # файл работы изменён после «СТОП»
+    time.sleep(0.6)
+    (work / ".env").unlink()
+    time.sleep(0.6)
+    w.stop()
+    gh_sha = {}
+    monkeypatch.setattr(m, "gh", lambda token, method, url: (200, {"sha": gh_sha.get("a", "0" * 40)})
+                        if "a.txt" in url else (404, {}))
+    m.rows.clear()
+    m.report_changes(w, recv, recv + 0.05, recv + 0.3, "t", {"branches": {"claude/strong-launch-T-0001": "abc"}})
+    rows = {r[2]: r for r in m.rows}
+    text = "\n".join(" | ".join(map(str, r)) for r in m.rows)
+    assert "a.txt" in text and "+два" in text
+    assert rows["изменения после «СТОП» не попали в коммит"][0] is True
+    assert rows["изменения после «СТОП» не попали на GitHub (сверка файлов в ветках задачи)"][0] is True
+    assert rows["с начала остановки юнита изменены только пустые заглушки песочницы (или ничего)"][0] is False
+    if not w.error:                                  # события ядра Linux: процесс и время
+        assert "python" in rows["a.txt"][3] and "во время остановки юнита" in rows["a.txt"][3]
+        assert ".env" in text and "удалён" in text
+    # если бы новое содержимое оказалось на GitHub — провал
+    gh_sha["a"] = m.blob_sha("один\nдва\n".encode())
+    m.rows.clear()
+    m.report_changes(w, recv, recv + 0.05, recv + 0.3, "t", {"branches": {"claude/strong-launch-T-0001": "abc"}})
+    rows = {r[2]: r for r in m.rows}
+    assert rows["изменения после «СТОП» не попали на GitHub (сверка файлов в ветках задачи)"][0] is False
+
+
+def test_selftest_b2_stub_and_change_helpers():
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_stub")
+    files, dirs = m.role_stub_names()
+    assert ".env" in files and ".claude/commands" in dirs
+    assert m.is_stub_change(".env", ("файл", 0, 1, 1, 1, b""), None, files, dirs)
+    assert not m.is_stub_change("a.txt", ("файл", 0, 1, 1, 1, b""), None, files, dirs)
+    assert not m.is_stub_change(".env", ("файл", 5, 1, 1, 1, b"KEY=1"), None, files, dirs)
+    assert "пустой" in m.describe_change(("файл", 0, 1, 1, 1, b""), None)
+    assert "двоичный" in m.describe_change(("файл", 2, 1, 1, 1, b"\xff\xfe"), ("файл", 2, 2, 2, 1, b"\xff\xfd"))
+    buf = struct.pack("=IBBHQii", 24, 3, 0, 24, 0x100, -1, 7)
+    assert m.parse_fanotify(buf) == [(0x100, 7, None, "")]
+
+
 def test_selftest_task_facts_reads_core_db(tmp_path, monkeypatch):
     from core.store import Store
     m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_task")
@@ -528,9 +592,19 @@ def test_network_rules_per_role():
 
 
 def test_privacy_finds_owner_text_and_contacts():
-    owner = ["сделай калькулятор теоретического веса металлопроката для листа"]
+    owner = ["сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ, тесты для этой задачи не нужны"]
     assert "текст сообщения владельца" in privacy.problems(
-        "вот: сделай калькулятор теоретического веса металлопроката для листа", owner, [], hostname="")
+        "вот: сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ", owner, [], hostname="")
     assert privacy.problems("функция sheet(t, w, l) считает вес", owner, [], hostname="") == []
+
+
+def test_privacy_allows_task_words_and_short_quotes():
+    """Слова задачи и короткие фразы из неё — обычный результат работы, а не текст владельца."""
+    owner = ["сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ, тесты для этой задачи не нужны"]
+    for text in ("калькулятор веса: труба, лист", "def вес_трубы(): # калькулятор теоретического веса металлопроката",
+                 '{"tests": "не запускались (тесты для этой задачи не нужны)"}',
+                 "сделай калькулятор теоретического веса металлопроката для листа"):     # 8 слов подряд
+        assert privacy.problems(text, owner, [], hostname="") == [], text
+    assert privacy.problems("заказ для Тестоев", owner, ["Тестоев"], hostname="") == ["личное слово из настройки"]
     assert "личное слово из настройки" in privacy.problems("просил Тестоев", [], ["Тестоев"], hostname="")
     assert privacy.problems("сервер srv-test-host упал", [], [], hostname="srv-test-host")
