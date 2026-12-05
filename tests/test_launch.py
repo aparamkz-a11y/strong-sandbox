@@ -454,6 +454,9 @@ def test_council_two_rounds_then_agree(env):
     gpt_jobs = [j for j in W.jobs if j["job"]["kind"] == "codex"]
     assert len(gpt_jobs) == 2
     assert "добавь трубу" in gpt_jobs[1]["files"]["prompt.txt"].decode()   # правки Claude дошли до GPT
+    reviews = [j for j in W.jobs if "-review" in j["job"]["job_id"]]
+    assert "<ДАННЫЕ твои прошлые правки>" not in reviews[0]["files"]["prompt.txt"].decode()
+    assert "добавь трубу" in reviews[1]["files"]["prompt.txt"].decode()   # Claude во 2-м раунде помнит свои правки
 
 
 def test_council_split_no_executor(env):

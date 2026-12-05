@@ -52,19 +52,31 @@ def plan_prompt(card: dict, recent: list[dict], snapshot: str, previous: dict | 
     return "\n\n".join(parts)
 
 
-def review_prompt(card: dict, plan: dict, recent: list[dict], snapshot: str) -> str:
-    return "\n\n".join([
+REVIEW_RULE = (
+    "Несогласие — только из-за блокирующего: план не решает задачу, делает лишнее или опасное, критерий "
+    "невыполним или непроверяем, риск безопасности. Пожелания и мелкие улучшения не повод для несогласия: "
+    "agree=true, а пожелания — в position. В edits — только блокирующие правки, не больше 5, каждая конкретная. "
+    "Совет длится 2 раунда: во втором раунде проверь, учтены ли твои прошлые правки, и новых правок не добавляй, "
+    "кроме блокирующих.")
+
+
+def review_prompt(card: dict, plan: dict, recent: list[dict], snapshot: str,
+                  prev_edits: list[str] | None = None) -> str:
+    parts = [
         "Ты — архитектор Claude системы STRONG. Архитектор GPT прислал план задачи для исполнителя в публичной "
         "песочнице. Проверь: решает ли план задачу, проверяемы ли критерии, не трогает ли лишнего, верно ли "
         "указано продолжение прошлой задачи, нет ли рисков безопасности.",
-        DATA_RULE, PRIVACY_RULE,
+        DATA_RULE, PRIVACY_RULE, REPORT_RULE, REVIEW_RULE,
         "Ответ — только JSON: agree (true, если план можно отдавать владельцу на разрешение как есть), "
         "edits (конкретные правки, если не согласен), position (твоя позиция для владельца, не больше 3 строк).",
         block("задача", card.get("text", "")),
         block("план GPT", plan),
         block("прошлые задачи", recent),
         block("репозиторий", snapshot),
-    ])
+    ]
+    if prev_edits:
+        parts += ["Это второй раунд: GPT переделал план по твоим прошлым правкам.", block("твои прошлые правки", prev_edits)]
+    return "\n\n".join(parts)
 
 
 def exec_prompt(task_id: str, gen: int, card: dict, plan: dict, remarks: list[str], allowed: list[str]) -> str:

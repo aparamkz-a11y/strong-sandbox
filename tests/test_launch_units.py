@@ -610,6 +610,15 @@ def test_prompts_report_is_required_protocol_file():
         assert "strong-report/<номер задачи>.json" in text and "keep_out" in text and "лишним изменением" in text
     assert prompts.REPORT_RULE not in prompts.exec_prompt("T-0001", 1, card, plan, [], ["sandbox/"])
 
+def test_review_prompt_blocking_only_and_remembers_round_one():
+    """Совет сходится: Claude не согласен только из-за блокирующего, во втором раунде видит свои прошлые правки."""
+    from core import prompts
+    card = {"text": "задача: сводка"}
+    first = prompts.review_prompt(card, {"goal": "x"}, [], "")
+    assert prompts.REVIEW_RULE in first and prompts.REPORT_RULE in first and "<ДАННЫЕ твои прошлые правки>" not in first
+    second = prompts.review_prompt(card, {"goal": "x"}, [], "", ["убрать проверку ветки"])
+    assert "<ДАННЫЕ твои прошлые правки>" in second and "убрать проверку ветки" in second
+
 def test_privacy_finds_owner_text_and_contacts():
     owner = ["сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ, тесты для этой задачи не нужны"]
     assert "текст сообщения владельца" in privacy.problems(

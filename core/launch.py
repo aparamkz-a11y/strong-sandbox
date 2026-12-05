@@ -112,7 +112,7 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
             text = prompts.plan_prompt(card, recent, snap, spec.get("previous"), spec.get("edits") or [])
             kind = "plan"
         elif purpose == "review":
-            text = prompts.review_prompt(card, spec["plan"], recent, snap)
+            text = prompts.review_prompt(card, spec["plan"], recent, snap, spec.get("prev_edits") or [])
             kind = "review"
         else:
             text = prompts.verdict_prompt(card, card["plan"], spec["diff"], spec.get("report"), spec["ci"],
@@ -396,8 +396,9 @@ def council(task_id: str) -> str:
     plan = arch(task_id, "gpt", "plan", 1, {"previous": None, "edits": []})
     if isinstance(plan, str):
         return plan
+    prev_edits: list = []
     for rnd in range(1, S.COUNCIL_ROUNDS + 1):
-        rev = arch(task_id, "claude", "review", rnd, {"plan": plan})
+        rev = arch(task_id, "claude", "review", rnd, {"plan": plan, "prev_edits": prev_edits})
         if isinstance(rev, str):
             return rev
         if rev["agree"]:
@@ -405,6 +406,7 @@ def council(task_id: str) -> str:
         if rnd == S.COUNCIL_ROUNDS:
             step_split(task_id, plan, rev)
             return "split"
+        prev_edits = rev["edits"]
         plan = arch(task_id, "gpt", "plan", rnd + 1, {"previous": plan, "edits": rev["edits"]})
         if isinstance(plan, str):
             return plan
