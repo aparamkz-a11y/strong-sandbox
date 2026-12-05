@@ -457,8 +457,9 @@ def test_selftest_b2_watch_names_file_process_and_commit(tmp_path, monkeypatch):
     assert rows["изменения после «СТОП» не попали на GitHub (сверка файлов в ветках задачи)"][0] is False
 
 
-def test_selftest_b2_stub_and_change_helpers():
+def test_selftest_b2_stub_and_change_helpers(monkeypatch):
     m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_stub")
+    monkeypatch.setattr(m, "SRC", ROOT / "нет")          # без установки: берётся strong-role рядом со скриптом
     files, dirs = m.role_stub_names()
     assert ".env" in files and ".claude/commands" in dirs
     assert m.is_stub_change(".env", ("файл", 0, 1, 1, 1, b""), None, files, dirs)
