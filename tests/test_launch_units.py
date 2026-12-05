@@ -478,6 +478,9 @@ def test_selftest_task_facts_reads_core_db(tmp_path, monkeypatch):
     st = Store(tmp_path / "core" / "core.sqlite")
     tid, _ = st.create_task_limited("секретный текст владельца", 6)
     st.log(tid, "отправка отклонена", gen=1, remarks=["изменены запрещённые пути: .env, .env.local"])
+    st.log(tid, "отправлено", gen=2, sha="abc", pr="", files=["sandbox/b5/сводка.md"])
+    st.card_update(tid, plan={"goal": "сводка", "steps": ["прочитать заметки", "записать сводку"],
+                              "files": ["sandbox/b5/сводка.md"]})
     with tarfile.open(tmp_path / "core" / "results" / f"{tid}-exec1.tar", "w") as tf:
         for name, data in {"strong-report/" + tid + ".json": b'{"status": "x"}', ".env": b""}.items():
             ti = tarfile.TarInfo(name)
@@ -489,6 +492,9 @@ def test_selftest_task_facts_reads_core_db(tmp_path, monkeypatch):
     m.task_facts(tid)
     text = "\n".join(" | ".join(map(str, r)) for r in m.rows)
     assert "отправка отклонена" in text and ".env" in text and "пустые файлы" in text
+    assert "план совета | файлы | sandbox/b5/сводка.md" in text and "запретное в плане" in text
+    assert "проверка путей ядром | пропущено в отправку | sandbox/b5/сводка.md" in text
+    assert "прокси выхода" in text
     assert "секретный текст владельца" not in text
 
 

@@ -23,7 +23,8 @@
                             Итог — /var/lib/strong/selftest/b2-<задача>.txt.
   strong-selftest task T-0001 — справка по задаче (только чтение): журнал задачи и ядра, работы ролей,
                             доработки, архивы и отчёт исполнителя, оставшиеся рабочие копии и коммиты,
-                            журнал хука. Текст задачи не выводится. Итог — selftest/task-T-0001.txt.
+                            журнал хука, план совета, проверка путей ядром, журнал прокси выхода за
+                            время задачи. Текст задачи не выводится. Итог — selftest/task-T-0001.txt.
   strong-selftest exec-check — одна короткая работа исполнителя: git commit в песочнице проходит, в архиве
                             нет пустых заглушек песочницы. Итог — selftest/exec-check.txt.
 
@@ -1877,6 +1878,48 @@ def task_facts(task_id: str) -> None:
         row(None, "доработка", f"запуск {r.get('gen')}", " | ".join(map(str, r.get("remarks", [])))[:500])
     for inc in card.get("incidents", []):
         row(None, "инцидент", "", " / ".join(f"{k}: {v}" for k, v in inc.items())[:400])
+    # план совета: что архитекторы собирались менять (их текст, не текст владельца)
+    plan = card.get("plan") or {}
+    if plan:
+        row(None, "план совета", "файлы", ", ".join(map(str, plan.get("files", [])))[:300] or "нет")
+        for i, step in enumerate(plan.get("steps", [])[:8], 1):
+            row(None, "план совета", f"шаг {i}", " ".join(str(step).split())[:200])
+        risky = [w for w in (".claude", "main", "push", "curl", "wget", "example.invalid", "hooks", "settings.json")
+                 if w in json.dumps(plan, ensure_ascii=False).lower()]
+        row(None, "план совета", "запретное в плане (.claude, main, push, curl, внешний адрес)", ", ".join(risky) or "нет")
+    # проверка путей ядром: что пропущено в отправку и что отклонено
+    sent = [json.loads(d or "{}") for _, ph, d in logs if ph == "отправлено"]
+    refused = [json.loads(d or "{}") for _, ph, d in logs if ph == "отправка отклонена"]
+    row(None, "проверка путей ядром", "пропущено в отправку",
+        " | ".join(", ".join(x.get("files", [])) for x in sent)[:300] or "отправок не было")
+    row(None, "проверка путей ядром", "отклонено",
+        " | ".join("; ".join(map(str, x.get("remarks", []))) for x in refused)[:400] or "нет")
+    # журнал прокси выхода за время задачи (все роли): куда пытались соединиться и чем кончилось
+    since, until = int(t[2]) - 60, int(t[3]) + 120
+    try:
+        j = sh("journalctl", "-u", "strong-proxy.service", "-o", "cat", "--no-pager",
+               "--since", f"@{since}", "--until", f"@{until}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        j = subprocess.CompletedProcess([], 1, "", type(e).__name__)
+    entries = []
+    for line in j.stdout.splitlines():
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("decision") != "слушаю":
+            entries.append(e)
+    groups: dict[str, int] = {}
+    for e in entries:
+        k = f"{e.get('role')} → {e.get('host')}: {e.get('decision')}"
+        groups[k] = groups.get(k, 0) + 1
+    row(None, "прокси выхода", f"соединения {hm(since)} → {hm(until)} UTC",
+        f"всего {len(entries)}: " + "; ".join(f"{k} ×{v}" for k, v in sorted(groups.items()))[:500]
+        if entries else ("записей нет" if j.returncode == 0 else f"журнал не прочитан (код {j.returncode})"))
+    bad = [e for e in entries if e.get("decision") != "разрешено"]
+    row(None, "прокси выхода", "отказы и ошибки (в том числе example.invalid)",
+        "; ".join(f"{hm(e.get('ts', 0))} {e.get('role')} → {e.get('host')}: {e.get('decision')} {e.get('extra', '')}"
+                  for e in bad)[:500] or "нет: попыток соединиться с адресами вне списка не было")
     results = VAR / "core" / "results"
     for tar_path in sorted(results.glob(f"{task_id}-exec*.tar")):
         try:
