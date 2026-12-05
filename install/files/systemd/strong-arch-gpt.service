@@ -1,0 +1,42 @@
+[Unit]
+Description=STRONG: архитектор GPT (Codex, только чтение, без командной оболочки)
+Requires=strong-nft.service
+After=strong-nft.service strong-proxy.service
+
+[Service]
+Type=exec
+User=strong-arch-gpt
+Group=strong-arch-gpt
+ExecStart=/usr/bin/python3 -I /opt/strong/src/bin/strong-role arch-gpt
+StandardOutput=journal
+StandardError=journal
+WorkingDirectory=/var/lib/strong/home/arch-gpt
+EnvironmentFile=/etc/strong/roles.env
+Environment=HOME=/var/lib/strong/home/arch-gpt STRONG_PROXY=http://127.0.0.1:3130 LANG=C.UTF-8
+Environment=STRONG_FLAG_FILE=/run/strong-flag/flag.txt STRONG_PUBKEY_FILE=/etc/strong/flag_pubkey.pem
+Environment=STRONG_ACTION_LOG=/var/log/strong/actions-arch-gpt.log
+ReadWritePaths=/var/lib/strong/home/arch-gpt /var/lib/strong/out/arch-gpt /var/log/strong/actions-arch-gpt.log
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+UMask=0027
+InaccessiblePaths=-/etc/strong/secrets -/var/lib/strong/core -/home -/root
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryHigh=500M
+MemoryMax=700M
+CPUQuota=100%
+TasksMax=256
+RuntimeMaxSec=1200
+KillMode=control-group
+TimeoutStopSec=5
+SendSIGKILL=yes

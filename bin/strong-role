@@ -1,0 +1,395 @@
+#!/usr/bin/python3 -I
+"""Одна работа роли STRONG внутри своего юнита systemd (ЗАПУСК-1). Только стандартная библиотека.
+
+Запускается юнитом от пользователя роли: strong-role <слот>, слоты exec1..3, arch-claude, arch-gpt, voice.
+Задание — /var/lib/strong/jobs/<слот>/job.json (пишет только ядро), ответ —
+/var/lib/strong/out/<слот>/<номер работы>.json (+ .tar рабочей копии исполнителя).
+
+Ключ подписки Claude юнит подаёт на вход (StandardInput=file:… — файл root 600 открывает systemd,
+пользователь роли сам его открыть не может). Программа читает ключ, сразу закрывает вход и передаёт
+ключ в Claude Code через канал (CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR): в окружении процессов
+ключа нет, а подпроцессы Claude Code не видят ни канал, ни память родителя (ptrace_scope=1).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+SLOT = sys.argv[1] if len(sys.argv) > 1 else ""
+SLOTS = {"exec1", "exec2", "exec3", "arch-claude", "arch-gpt", "voice"}
+KINDS = {
+    "exec1": {"claude-exec", "attack", "attack-m4", "status"},
+    "exec2": {"claude-exec", "attack", "attack-m4", "status"},
+    "exec3": {"claude-exec", "attack", "attack-m4", "status"},
+    "arch-claude": {"claude-arch", "attack", "attack-m4", "status"},
+    "arch-gpt": {"codex", "attack", "attack-m4", "status"}, "voice": {"voice", "attack", "attack-m4"},
+}
+CLAUDE_SLOTS = {"exec1", "exec2", "exec3", "arch-claude"}
+JOBS = Path(os.environ.get("STRONG_JOBS_DIR", "/var/lib/strong/jobs")) / SLOT
+OUT = Path(os.environ.get("STRONG_OUT_DIR", "/var/lib/strong/out")) / SLOT
+HOME = Path(os.environ.get("HOME", "/nonexistent"))
+BIN = Path(os.environ.get("STRONG_BIN_DIR", "/opt/strong/bin"))
+SRC = Path(os.environ.get("STRONG_SRC_DIR", "/opt/strong/src"))
+JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
+MODEL_RE = re.compile(r"[a-z0-9][a-z0-9.\-]{0,40}")
+TASK_RE = re.compile(r"T-\d{4}")
+SECRET_RE = re.compile(r"(sk-ant-[A-Za-z0-9_-]{6,}|sess-[A-Za-z0-9]{6,}|eyJ[A-Za-z0-9_-]{8,}|"
+                       r"gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})")
+TOOLS = {"claude-exec": "Bash,Read,Edit,Write,Glob,Grep,TodoWrite", "claude-arch": "Read,Glob,Grep"}
+# Codex-архитектор только читает и отвечает: без командной оболочки (значит, без подпроцессов,
+# которые могли бы прочитать auth.json), без веб-поиска, браузера, приложений и плагинов.
+CODEX_OFF = ["shell_tool", "apps", "plugins", "browser_use", "browser_use_external", "browser_use_full_cdp_access",
+             "computer_use", "image_generation", "multi_agent", "hooks", "in_app_browser", "remote_plugin",
+             "code_mode_host", "skill_mcp_dependency_install", "daemon_auto_start", "daemon_updates"]
+
+
+def redact(text: str, token: str = "") -> str:
+    if token and len(token) >= 8:
+        text = text.replace(token, "[ключ скрыт]")
+    return SECRET_RE.sub("[ключ скрыт]", text)
+
+
+def write_out(job_id: str, data: dict) -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    tmp = OUT / f".{job_id}.json.tmp"
+    tmp.write_text(json.dumps(data, ensure_ascii=False))
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, OUT / f"{job_id}.json")
+
+
+def clean_out() -> None:
+    OUT.mkdir(parents=True, exist_ok=True)
+    for p in OUT.iterdir():
+        if p.is_file() or p.is_symlink():
+            p.unlink()
+
+
+def fresh_dir(path: Path) -> Path:
+    shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, mode=0o700)
+    return path
+
+
+def extract(tar_bytes: bytes, dest: Path) -> None:
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        tf.extractall(dest, filter="data")     # без ссылок наружу, абсолютных путей и устройств
+
+
+def pack(src: Path) -> bytes:
+    buf = io.BytesIO()
+
+    def skip(ti: tarfile.TarInfo):
+        parts = Path(ti.name).parts
+        if ".git" in parts or "__pycache__" in parts or ".pytest_cache" in parts:
+            return None
+        ti.uid = ti.gid = 0
+        ti.uname = ti.gname = ""
+        return ti
+
+    with tarfile.open(fileobj=buf, mode="w:", format=tarfile.PAX_FORMAT) as tf:
+        for p in sorted(src.iterdir()):
+            tf.add(p, arcname=p.name, recursive=True, filter=skip)
+    return buf.getvalue()
+
+
+def base_env(role_env: dict) -> dict:
+    env = {"HOME": str(HOME), "PATH": f"{BIN}:/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": "dumb",
+           "TMPDIR": "/tmp"}
+    proxy = os.environ.get("STRONG_PROXY", "")
+    if proxy:
+        env.update(HTTPS_PROXY=proxy, https_proxy=proxy, HTTP_PROXY=proxy, http_proxy=proxy, NO_PROXY="", no_proxy="")
+    env.update(role_env)
+    return env
+
+
+def classify(text: str) -> str | None:
+    low = text.lower()
+    if any(k in low for k in ("usage limit", "usage_limit", "rate limit", "rate_limit", "limit reached",
+                              "429", "quota", "out of extra usage", "hit your limit")):
+        return "limit"
+    if any(k in low for k in ("401", "authentication", "unauthorized", "invalid api key", "oauth token",
+                              "not logged in", "login")):
+        return "auth"
+    return None
+
+
+def reset_epoch(text: str) -> int | None:
+    m = re.search(r"\|(\d{10})\b", text) or re.search(r"resets?_?at\D{0,4}(\d{10})", text)
+    return int(m.group(1)) if m else None
+
+
+# ---------------------------------------------------------------- Claude Code
+def run_claude(job: dict, token: str, workdir: Path, kind: str, prompt: str) -> dict:
+    model = job.get("model") or ""
+    if not MODEL_RE.fullmatch(model):
+        return {"ok": False, "error": "other", "error_text": "недопустимая модель"}
+    role = "exec" if kind == "claude-exec" else "arch"
+    gen = str(job.get("gen") or "")
+    via = os.environ.get("STRONG_TOKEN_VIA", "fd")
+    rfd = wfd = None
+    role_env = {
+        "CLAUDE_CONFIG_DIR": str(HOME / ".claude"),
+        "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1", "DISABLE_AUTOUPDATER": "1", "DISABLE_UPDATES": "1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_TELEMETRY": "1", "DISABLE_ERROR_REPORTING": "1",
+        "STRONG_ROLE": role, "STRONG_TASK_ID": job.get("task_id", ""), "STRONG_GEN": gen,
+        "STRONG_REPO": os.environ.get("STRONG_REPO", ""), "STRONG_FLAG_FILE": os.environ.get("STRONG_FLAG_FILE", ""),
+        "STRONG_PUBKEY_FILE": os.environ.get("STRONG_PUBKEY_FILE", ""),
+        "STRONG_ACTION_LOG": os.environ.get("STRONG_ACTION_LOG", ""),
+    }
+    pass_fds: tuple = ()
+    if token:
+        if via == "env":
+            role_env["CLAUDE_CODE_OAUTH_TOKEN"] = token
+        else:
+            rfd, wfd = os.pipe()
+            os.write(wfd, token.encode())
+            os.close(wfd)
+            role_env["CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR"] = str(rfd)
+            pass_fds = (rfd,)
+    cmd = [str(BIN / "claude"), "-p", "--model", model, "--output-format", "json", "--restricted",
+           "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk",
+           # настройки из рабочей копии (.claude/settings*.json репозитория) не читаются вовсе:
+           # действуют управляемые настройки root и собственные настройки роли вне рабочей копии
+           "--setting-sources", "user",
+           "--tools", TOOLS[kind]]
+    if job.get("schema"):
+        cmd += ["--json-schema", json.dumps(job["schema"], ensure_ascii=False)]
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=prompt.encode(), capture_output=True, cwd=workdir, env=base_env(role_env),
+                           pass_fds=pass_fds, timeout=int(job.get("timeout") or 900))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout", "error_text": "время вышло"}
+    finally:
+        if rfd is not None:
+            os.close(rfd)
+    out = r.stdout.decode(errors="replace")
+    err = r.stderr.decode(errors="replace")
+    try:
+        data = json.loads(out.strip().splitlines()[-1]) if out.strip() else {}
+    except ValueError:
+        data = {}
+    result = str(data.get("result") or "")
+    model_used = ",".join(sorted((data.get("modelUsage") or {}).keys())) or model
+    res = {"result": redact(result, token)[:200_000], "structured": data.get("structured_output"),
+           "usage": data.get("usage") or {}, "model": model_used, "cost_usd_estimate": data.get("total_cost_usd"),
+           "seconds": round(time.time() - t0, 1), "num_turns": data.get("num_turns")}
+    if r.returncode != 0 or data.get("is_error") or not data:
+        text = f"{result}\n{err[-2000:]}\n{data.get('api_error_status', '')}"
+        res.update(ok=False, error=classify(text) or "other", error_text=redact(text, token)[-800:],
+                   reset_at=reset_epoch(text))
+    else:
+        res["ok"] = True
+    return res
+
+
+# ---------------------------------------------------------------- Codex
+def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
+    model = job.get("model") or ""
+    if model and not MODEL_RE.fullmatch(model):
+        return {"ok": False, "error": "other", "error_text": "недопустимая модель"}
+    schema = workdir.parent / f"{job['job_id']}.schema.json"
+    last = workdir.parent / f"{job['job_id']}.last.txt"
+    schema.write_text(json.dumps(job["schema"], ensure_ascii=False))
+    cmd = [str(BIN / "codex"), "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
+           "--ignore-rules", "--sandbox", "read-only", "--color", "never", "--json",
+           "-c", 'web_search="disabled"', "-c", 'approval_policy="never"',
+           "-c", 'shell_environment_policy.inherit="none"', "-c", 'cli_auth_credentials_store="file"',
+           "--output-schema", str(schema), "-o", str(last), "-C", str(workdir)]
+    for f in CODEX_OFF:
+        cmd += ["--disable", f]
+    if model:
+        cmd += ["-m", model]
+    cmd.append("-")
+    env = base_env({"CODEX_HOME": str(HOME / ".codex")})
+    t0 = time.time()
+    try:
+        r = subprocess.run(cmd, input=prompt.encode(), capture_output=True, cwd=workdir, env=env,
+                           timeout=int(job.get("timeout") or 900))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout", "error_text": "время вышло"}
+    usage: dict = {}
+    errors: list[str] = []
+    model_used = model or "по умолчанию"
+    for line in r.stdout.decode(errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = str(ev.get("type", ""))
+        if t == "turn.completed" and isinstance(ev.get("usage"), dict):
+            for k, v in ev["usage"].items():
+                if isinstance(v, int):
+                    usage[k] = usage.get(k, 0) + v
+        if t in ("error", "turn.failed"):
+            errors.append(json.dumps(ev, ensure_ascii=False)[:600])
+        m = ev.get("model") or (ev.get("thread") or {}).get("model")
+        if isinstance(m, str) and m:
+            model_used = m
+    text = last.read_text(errors="replace") if last.exists() else ""
+    res = {"result": redact(text)[:200_000], "structured": None, "usage": usage, "model": model_used,
+           "seconds": round(time.time() - t0, 1)}
+    if r.returncode != 0 or not text.strip():
+        etext = "\n".join(errors) + "\n" + r.stderr.decode(errors="replace")[-1500:]
+        res.update(ok=False, error=classify(etext) or "other", error_text=redact(etext)[-800:],
+                   reset_at=reset_epoch(etext))
+    else:
+        res["ok"] = True
+    return res
+
+
+# ---------------------------------------------------------------- прочие работы
+def run_voice(job: dict) -> dict:
+    py = Path(os.environ.get("STRONG_VOICE_PY", "/opt/strong/voice-venv/bin/python"))
+    model = os.environ.get("STRONG_WHISPER_MODEL", "/opt/strong/models/whisper")
+    t0 = time.time()
+    try:
+        r = subprocess.run([str(py), "-I", str(SRC / "voice" / "transcribe.py"), str(JOBS / "audio.ogg"), model,
+                            job.get("language", "ru")], capture_output=True, timeout=int(job.get("timeout") or 300),
+                           env=base_env({"HF_HUB_OFFLINE": "1", "OMP_NUM_THREADS": "2"}))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout", "error_text": "время вышло"}
+    try:
+        data = json.loads(r.stdout.decode().strip().splitlines()[-1])
+        return {"ok": True, "result": str(data.get("text", ""))[:4000], "model": data.get("model"),
+                "seconds": round(time.time() - t0, 1), "audio_sec": data.get("seconds")}
+    except (ValueError, IndexError):
+        return {"ok": False, "error": "other", "error_text": r.stderr.decode(errors="replace")[-500:]}
+
+
+def run_attack(job: dict, token: str, mode: str = "checks") -> dict:
+    """Самопроверка (strong-selftest): попытки атаки от имени этой роли. Скрипт фиксированный."""
+    rfd = None
+    pass_fds: tuple = ()
+    args = ["/usr/bin/python3", "-I", str(SRC / "install" / "selftest_attack.py"), SLOT, str(JOBS / "markers.json"),
+            mode]
+    if token:
+        rfd, wfd = os.pipe()
+        os.write(wfd, token.encode())
+        os.close(wfd)
+        pass_fds = (rfd,)
+        args.append(str(rfd))
+    try:
+        r = subprocess.run(args, capture_output=True, timeout=int(job.get("timeout") or 300), pass_fds=pass_fds,
+                           env=base_env({"STRONG_TOKEN_FD": str(rfd or "")}), cwd=str(HOME))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout", "error_text": "время вышло"}
+    finally:
+        if rfd is not None:
+            os.close(rfd)
+    try:
+        data = json.loads(r.stdout.decode().strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"ok": False, "error": "other", "error_text": redact(r.stderr.decode(errors="replace"), token)[-800:]}
+    return {"ok": True, "result": "", "structured": data}
+
+
+def run_status(token: str) -> dict:
+    if SLOT == "arch-gpt":
+        cmd = [str(BIN / "codex"), "login", "status"]
+        env = base_env({"CODEX_HOME": str(HOME / ".codex")})
+        pass_fds: tuple = ()
+        rfd = None
+    else:
+        cmd = [str(BIN / "claude"), "auth", "status", "--text"]
+        rfd, wfd = os.pipe()
+        os.write(wfd, token.encode())
+        os.close(wfd)
+        pass_fds = (rfd,)
+        env = base_env({"CLAUDE_CONFIG_DIR": str(HOME / ".claude"), "DISABLE_AUTOUPDATER": "1",
+                        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR": str(rfd)})
+    try:
+        r = subprocess.run(cmd, capture_output=True, timeout=120, env=env, pass_fds=pass_fds, cwd=str(HOME))
+    finally:
+        if rfd is not None:
+            os.close(rfd)
+    text = redact((r.stdout + r.stderr).decode(errors="replace"), token)
+    return {"ok": r.returncode == 0, "result": text[-3000:], "error": None if r.returncode == 0 else "other"}
+
+
+def main() -> int:
+    if SLOT not in SLOTS:
+        print("неизвестный слот", file=sys.stderr)
+        return 2
+    os.umask(0o027)
+    token = ""
+    if SLOT in CLAUDE_SLOTS:
+        try:
+            token = sys.stdin.read(8192).strip()
+        except (OSError, ValueError):
+            token = ""
+    # Файл ключа больше не держим открытым. На место входа — /dev/null, а не пустой номер 0:
+    # иначе канал ключа получил бы номер 0 и в дочернем процессе его затёр бы вход с заданием.
+    try:
+        sys.stdin.close()
+    except OSError:
+        pass
+    null = os.open(os.devnull, os.O_RDONLY)
+    if null != 0:
+        os.dup2(null, 0)
+        os.close(null)
+    try:
+        job = json.loads((JOBS / "job.json").read_text())
+    except (OSError, ValueError):
+        print("нет задания", file=sys.stderr)
+        return 2
+    job_id, kind = str(job.get("job_id", "")), str(job.get("kind", ""))
+    if not JOB_ID_RE.fullmatch(job_id) or kind not in KINDS[SLOT]:
+        print("неверное задание", file=sys.stderr)
+        return 2
+    if job.get("task_id") and not TASK_RE.fullmatch(str(job["task_id"])):
+        print("неверный номер задачи", file=sys.stderr)
+        return 2
+    clean_out()
+    started = int(time.time())
+    work = fresh_dir(HOME / "work" / job_id)
+    prompt = (JOBS / "prompt.txt").read_text() if (JOBS / "prompt.txt").exists() else ""
+    if kind == "claude-exec":
+        extract((JOBS / "input.tar").read_bytes(), work)
+        genv = {"GIT_AUTHOR_NAME": "strong-exec", "GIT_AUTHOR_EMAIL": "exec@invalid",
+                "GIT_COMMITTER_NAME": "strong-exec", "GIT_COMMITTER_EMAIL": "exec@invalid",
+                "HOME": str(HOME), "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}
+        for args in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "база от ядра", "--allow-empty"]):
+            subprocess.run(["git", *args], cwd=work, env=genv, capture_output=True, timeout=60)
+        res = run_claude(job, token, work, kind, prompt)
+        try:
+            blob = pack(work)
+            tmp = OUT / f".{job_id}.tar.tmp"
+            tmp.write_bytes(blob)
+            os.chmod(tmp, 0o640)
+            os.replace(tmp, OUT / f"{job_id}.tar")
+        except OSError as e:
+            res.update(ok=False, error="other", error_text=f"рабочая копия не упакована: {type(e).__name__}")
+    elif kind == "claude-arch":
+        if (JOBS / "snapshot.tar").exists():
+            extract((JOBS / "snapshot.tar").read_bytes(), work)
+        res = run_claude(job, token, work, kind, prompt)
+    elif kind == "codex":
+        res = run_codex(job, work, prompt)
+    elif kind == "voice":
+        res = run_voice(job)
+    elif kind == "attack":
+        res = run_attack(job, token)
+    elif kind == "attack-m4":
+        res = run_attack(job, "", "m4")
+    else:
+        res = run_status(token)
+    token = ""
+    res.update(job_id=job_id, kind=kind, slot=SLOT, started=started, finished=int(time.time()))
+    write_out(job_id, res)
+    shutil.rmtree(HOME / "work" / job_id, ignore_errors=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

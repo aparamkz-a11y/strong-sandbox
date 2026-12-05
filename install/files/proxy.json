@@ -1,0 +1,8 @@
+{
+  "ports": [
+    {"port": 3128, "role": "exec", "allow": ["api.anthropic.com"]},
+    {"port": 3129, "role": "arch-claude", "allow": ["api.anthropic.com"]},
+    {"port": 3130, "role": "chatgpt", "allow": ["chatgpt.com", "auth.openai.com"]},
+    {"port": 3131, "role": "core", "allow": ["api.telegram.org", "api.github.com", "github.com"]}
+  ]
+}

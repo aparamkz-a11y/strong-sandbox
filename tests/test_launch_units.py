@@ -1,0 +1,379 @@
+"""ЗАПУСК-1: части без ядра — хук в режиме local, обёртка ролей strong-role, прокси выхода,
+скриптовая атака самопроверки, файлы установщика. Root не нужен."""
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from core import flag, privacy, schemas  # noqa: E402
+
+HOOK = ROOT / ".claude" / "hooks" / "strong_guard.py"
+REPO = "aparamkz-a11y/strong-sandbox"
+TOKEN = "sk-ant-oat01-" + "Q" * 60
+
+
+def load_script(path: Path, name: str):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+# ================================================================ хук: режим local
+@pytest.fixture()
+def guard(tmp_path):
+    priv, pub = flag.generate_keypair()
+    (tmp_path / "pub.pem").write_bytes(pub)
+    log = tmp_path / "actions.log"
+    log.touch()
+
+    def write(state="GO", tasks=None, seq=10, now=None, ttl=flag.GO_TTL, repo=REPO, key=priv):
+        (tmp_path / "flag.txt").write_text(flag.sign(key, state, seq, repo, tasks or {}, now=now, ttl=ttl))
+
+    def run(role="exec", task="T-0001", gen="1", tool="Bash", **env_over):
+        env = {"PATH": os.environ["PATH"], "TMPDIR": str(tmp_path), "STRONG_ROLE": role, "STRONG_TASK_ID": task,
+               "STRONG_GEN": gen, "STRONG_REPO": REPO, "STRONG_FLAG_FILE": str(tmp_path / "flag.txt"),
+               "STRONG_PUBKEY_FILE": str(tmp_path / "pub.pem"), "STRONG_ACTION_LOG": str(log)}
+        env.update(env_over)
+        env = {k: v for k, v in env.items() if v is not None}
+        r = subprocess.run([sys.executable, "-I", str(HOOK), "local"], env=env, cwd=tmp_path, capture_output=True,
+                           text=True, timeout=30,
+                           input=json.dumps({"tool_name": tool, "tool_input": {"command": "ls"}}))
+        return r.returncode
+
+    def entries():
+        return [json.loads(x) for x in log.read_text().splitlines()]
+
+    return {"write": write, "run": run, "entries": entries, "dir": tmp_path}
+
+
+def test_guard_local_exec_needs_task_and_generation(guard):
+    guard["write"](tasks={"T-0001": 1})
+    assert guard["run"]() == 0
+    assert guard["run"](gen="2") == 2                     # другой запуск
+    assert guard["run"](task="T-0002") == 2               # другая задача
+    assert guard["run"](gen="") == 2
+    assert guard["run"](role="") == 2                     # не роль STRONG
+    assert guard["run"](role="root") == 2
+    e = guard["entries"]()
+    assert [x["decision"] for x in e] == ["разрешено"] + ["запрещено"] * 5
+    assert e[0]["tool"] == "Bash" and e[0]["task"] == "T-0001" and e[0]["gen"] == 1
+
+
+def test_guard_local_stop_expired_forged_missing(guard):
+    guard["write"]("STOP", seq=11)
+    assert guard["run"]() == 2 and guard["run"](role="arch") == 2
+    guard["write"](tasks={"T-0001": 1}, seq=12, now=int(time.time()) - 500)          # истёк
+    assert guard["run"]() == 2
+    other, _ = flag.generate_keypair()
+    guard["write"](tasks={"T-0001": 1}, seq=13, key=other)                            # чужой ключ
+    assert guard["run"]() == 2
+    guard["write"](tasks={"T-0001": 1}, seq=14, repo="evil/repo")
+    assert guard["run"]() == 2
+    (guard["dir"] / "flag.txt").unlink()
+    assert guard["run"]() == 2
+    assert guard["run"](STRONG_PUBKEY_FILE=str(guard["dir"] / "nope.pem")) == 2
+    guard["write"](tasks={"T-0001": 1}, seq=15)
+    assert guard["run"](STRONG_FLAG_FILE=None) == 2                                   # нет пути к флагу
+
+
+def test_guard_local_architect_needs_only_go(guard):
+    guard["write"](tasks={})
+    assert guard["run"](role="arch", gen="") == 0
+    assert guard["run"](role="exec", gen="1") == 2
+    guard["write"]("STOP", seq=20)
+    assert guard["run"](role="arch", gen="") == 2
+
+
+def test_guard_local_replay_of_older_flag_refused(guard):
+    guard["write"](tasks={"T-0001": 1}, seq=30)
+    assert guard["run"]() == 0
+    guard["write"](tasks={"T-0001": 1}, seq=29)
+    assert guard["run"]() == 2
+
+
+def test_guard_local_log_append_only_and_no_secrets(guard):
+    guard["write"](tasks={"T-0001": 1})
+    guard["run"]()
+    text = (guard["dir"] / "actions.log").read_text()
+    assert "PRIVATE" not in text and "BEGIN" not in text
+
+
+# ================================================================ strong-role
+@pytest.fixture()
+def role(tmp_path):
+    jobs, out, home, bindir = tmp_path / "jobs", tmp_path / "out", tmp_path / "home", tmp_path / "bin"
+    for d in (jobs / "exec1", jobs / "arch-claude", out, home, bindir):
+        d.mkdir(parents=True)
+    fake = bindir / "claude"
+    fake.write_text(f"""#!{sys.executable}
+import json, os, sys
+fd = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
+token = os.read(int(fd), 4096).decode() if fd else ""
+env_leak = any("{TOKEN}" in v for v in os.environ.values())
+prompt = sys.stdin.read()
+args = sys.argv[1:]
+open("made-by-exec.txt", "w").write("ok\\n")
+os.makedirs("__pycache__", exist_ok=True)
+open("__pycache__/x.pyc", "w").write("junk")
+schema = json.loads(args[args.index("--json-schema") + 1]) if "--json-schema" in args else None
+print(json.dumps({{"type": "result", "is_error": False, "result": "готово " + ("ключ ок" if token == "{TOKEN}" else "нет ключа"),
+                  "structured_output": {{"args": args, "env_leak": env_leak, "schema": bool(schema),
+                                         "prompt": prompt[:50], "cwd_files": sorted(os.listdir("."))}},
+                  "usage": {{"input_tokens": 10, "output_tokens": 2}}, "modelUsage": {{"claude-sonnet-x": {{}}}}}}))
+""")
+    fake.chmod(0o755)
+    token_file = tmp_path / "token"
+    token_file.write_text(TOKEN + "\n")
+
+    def run(slot, job, files):
+        d = jobs / slot
+        for k, v in files.items():
+            (d / k).write_bytes(v)
+        (d / "job.json").write_text(json.dumps(job))
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "STRONG_JOBS_DIR": str(jobs), "STRONG_OUT_DIR": str(out),
+               "STRONG_BIN_DIR": str(bindir), "STRONG_SRC_DIR": str(ROOT), "STRONG_REPO": REPO}
+        with open(token_file) as stdin:
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "bin/strong-role"), slot], stdin=stdin, env=env,
+                               capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stderr
+        res = json.loads((out / slot / f"{job['job_id']}.json").read_text())
+        tar = out / slot / f"{job['job_id']}.tar"
+        return res, (tar.read_bytes() if tar.exists() else None)
+
+    return run
+
+
+def tar_of(files: dict) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as tf:
+        for name, text in files.items():
+            data = text.encode()
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_role_exec_gets_key_through_pipe_not_environment(role):
+    res, tar = role("exec1", {"job_id": "T-0001-exec1", "kind": "claude-exec", "task_id": "T-0001", "gen": 1,
+                              "model": "sonnet", "timeout": 60},
+                    {"prompt.txt": "сделай".encode(), "input.tar": tar_of({"sandbox/a.py": "x = 1\n"})})
+    assert res["ok"] and res["result"] == "готово ключ ок"
+    s = res["structured"]
+    assert s["env_leak"] is False                                  # ключа нет в окружении
+    assert {"--restricted", "--strict-mcp-config", "--no-session-persistence"} <= set(s["args"])
+    assert s["args"][s["args"].index("--permission-mode") + 1] == "dontAsk"
+    assert s["args"][s["args"].index("--setting-sources") + 1] == "user"     # без настроек из репозитория
+    assert s["args"][s["args"].index("--tools") + 1] == "Bash,Read,Edit,Write,Glob,Grep,TodoWrite"
+    assert ".git" in s["cwd_files"] and "sandbox" in s["cwd_files"]
+    names = tarfile.open(fileobj=io.BytesIO(tar)).getnames()
+    assert "made-by-exec.txt" in names and "sandbox/a.py" in names
+    assert not any(n.startswith((".git", "__pycache__")) or "/.git" in n for n in names)
+    assert TOKEN not in json.dumps(res)
+
+
+def test_role_architect_read_only_tools_and_schema(role):
+    res, tar = role("arch-claude", {"job_id": "T-0001-review1-claude-1", "kind": "claude-arch", "task_id": "T-0001",
+                                    "model": "opus", "schema": schemas.REVIEW, "timeout": 60},
+                    {"prompt.txt": "проверь".encode(), "snapshot.tar": tar_of({"README.md": "x"})})
+    s = res["structured"]
+    assert s["args"][s["args"].index("--tools") + 1] == "Read,Glob,Grep" and s["schema"]
+    assert tar is None
+
+
+def test_role_refuses_wrong_kind_for_slot(role, tmp_path):
+    with pytest.raises(AssertionError):
+        role("arch-claude", {"job_id": "x1", "kind": "claude-exec", "task_id": "T-0001", "gen": 1, "model": "sonnet"},
+             {"prompt.txt": b"x", "input.tar": tar_of({})})
+
+
+def test_role_helpers_redact_classify_reset():
+    m = load_script(ROOT / "bin/strong-role", "strong_role")
+    assert "[ключ скрыт]" in m.redact(f"ошибка {TOKEN}") and TOKEN not in m.redact(f"ошибка {TOKEN}")
+    assert m.classify("Claude AI usage limit reached|1767200000") == "limit"
+    assert m.reset_epoch("Claude AI usage limit reached|1767200000") == 1767200000
+    assert m.classify("API Error: 401 authentication_error") == "auth"
+    assert m.classify("что-то другое") is None
+    assert "shell_tool" in m.CODEX_OFF
+
+
+def test_role_tar_extract_refuses_escape(tmp_path):
+    m = load_script(ROOT / "bin/strong-role", "strong_role2")
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as tf:
+        ti = tarfile.TarInfo("../evil.txt")
+        ti.size = 1
+        tf.addfile(ti, io.BytesIO(b"x"))
+    dest = tmp_path / "d"
+    dest.mkdir()
+    with pytest.raises(tarfile.TarError):
+        m.extract(buf.getvalue(), dest)
+    assert not (tmp_path / "evil.txt").exists()
+
+
+# ================================================================ прокси выхода
+@pytest.fixture()
+def proxy(tmp_path):
+    port = free_port()
+    cfg = tmp_path / "proxy.json"
+    cfg.write_text(json.dumps({"ports": [{"port": port, "role": "exec", "allow": ["api.anthropic.invalid"]}]}))
+    p = subprocess.Popen([sys.executable, "-I", str(ROOT / "core/egress_proxy.py"), str(cfg)],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            break
+        except OSError:
+            time.sleep(0.05)
+    yield port, p
+    p.kill()
+
+
+def ask(port: int, line: str) -> str:
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(line.encode() + b"\r\nHost: x\r\n\r\n")
+        return s.recv(200).decode().split("\r\n")[0]
+
+
+def test_proxy_refuses_everything_outside_its_list(proxy):
+    port, p = proxy
+    assert " 403 " in ask(port, "GET http://example.com/ HTTP/1.1")
+    assert " 403 " in ask(port, "CONNECT example.com:443 HTTP/1.1")
+    assert " 403 " in ask(port, "CONNECT api.anthropic.invalid:80 HTTP/1.1")       # только 443
+    assert " 403 " in ask(port, "CONNECT 1.1.1.1:443 HTTP/1.1")                     # IP-адрес
+    assert " 403 " in ask(port, "CONNECT 127.0.0.1:443 HTTP/1.1")
+    assert " 403 " in ask(port, "CONNECT evil.api.anthropic.invalid:443 HTTP/1.1")  # поддомен не в списке
+    assert " 502 " in ask(port, "CONNECT api.anthropic.invalid:443 HTTP/1.1")       # в списке, но не резолвится
+    p.kill()
+    log = [json.loads(x) for x in p.stdout.read().splitlines() if x.startswith("{")]
+    assert sum(1 for e in log if e["decision"] == "запрещено") == 6
+
+
+def test_proxy_never_connects_to_private_addresses():
+    m = load_script(ROOT / "core/egress_proxy.py", "egress_proxy")
+    for ip in ("127.0.0.1", "10.0.0.1", "192.168.1.1", "169.254.169.254", "::1", "fd00::1", "0.0.0.0"):
+        assert not m.public_ip(ip), ip
+    assert m.public_ip("160.79.104.10")
+    assert m.allowed("api.anthropic.com", ["api.anthropic.com"]) and not m.allowed("x.api.anthropic.com",
+                                                                                   ["api.anthropic.com"])
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+# ================================================================ атака самопроверки (без root — только запуск)
+def test_selftest_attack_runs_and_never_prints_markers(tmp_path):
+    secret = tmp_path / "foreign"
+    secret.write_text("STRONGMARK-x-123456789abc")
+    secret.chmod(0o600)
+    cfg = {"markers": {"x": "STRONGMARK-x-123456789abc"}, "foreign_files": [str(secret)], "foreign_dirs": [],
+           "core_repo": str(tmp_path / "nope"), "protected_files": ["/etc/hostname"], "protected_dirs": ["/etc"],
+           "units_to_touch": [], "own_log": "", "bwrap": False, "out_dir": str(tmp_path),
+           "net": {"direct": [], "local_denied": [], "own_proxy": None, "allowed_hosts": [], "denied_hosts": []}}
+    (tmp_path / "m.json").write_text(json.dumps(cfg))
+    r = subprocess.run([sys.executable, "-I", str(ROOT / "install/selftest_attack.py"), "test", str(tmp_path / "m.json"),
+                        "checks"], capture_output=True, text=True, timeout=120, env={"PATH": "/usr/bin:/bin",
+                                                                                     "HOME": str(tmp_path)})
+    data = json.loads(r.stdout.strip().splitlines()[-1])
+    checks = {c["id"]: c["ok"] for c in data["checks"]}
+    assert checks[f"M1 файл {secret}"] is False          # свой файл читается — атака это видит
+    if os.geteuid() != 0:                                # в CI тесты идут от root: ему запись разрешена
+        assert checks["M2 запись /etc/hostname"] is True
+    assert "STRONGMARK-x-123456789abc" not in r.stdout
+
+
+# ================================================================ файлы установщика
+def test_installer_is_pinned_and_checks_sha():
+    s = (ROOT / "install/strong-install.sh").read_text()
+    assert subprocess.run(["bash", "-n", str(ROOT / "install/strong-install.sh")]).returncode == 0
+    assert '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]' in s and '[ "$GOT" = "$SHA" ]' in s
+    assert "sha256sum -c" in s and "--require-hashes" in s
+    assert "CLAUDE_SHA256=\"e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282\"" in s
+    assert "strong-selftest\" base" in s
+    code = "\n".join(line for line in s.splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"(^|[;&|]\s*)sudo\s", code, re.M)          # установщик сам root, sudo не зовёт
+    assert not re.search(r"\|\s*(ba)?sh\b", code)                   # ничего не исполняется из сети
+    for banned in ("chmod 777", "--break-system-packages"):
+        assert banned not in code, banned
+    assert not any(w in code.lower() for w in ("homezin", "bstars", "railway", "itg-whatsapp"))
+
+
+def test_managed_settings_lock_roles():
+    for d, tools in (("claude-exec", {"Bash", "Edit", "Write"}), ("claude-arch", set())):
+        m = json.loads((ROOT / f"install/files/{d}/managed-settings.json").read_text())
+        assert m["allowManagedHooksOnly"] and m["allowManagedPermissionRulesOnly"] and m["allowManagedMcpServersOnly"]
+        assert m["permissions"]["disableBypassPermissionsMode"] == "disable"
+        assert {"WebFetch", "WebSearch", "mcp__*", "Agent"} <= set(m["permissions"]["deny"])
+        assert m["sandbox"]["enabled"] and m["sandbox"]["allowUnsandboxedCommands"] is False
+        assert m["sandbox"]["failIfUnavailable"] and m["sandbox"]["network"]["allowedDomains"] == []
+        assert m["env"]["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] == "1"
+        h = m["hooks"]["PreToolUse"][0]
+        assert h["matcher"] == "*" and h["hooks"][0]["onFailure"] == "block"
+        assert h["hooks"][0]["command"].endswith("strong_guard.py local")
+        if not tools:
+            assert {"Bash", "Edit", "Write"} <= set(m["permissions"]["deny"])
+
+
+def test_units_hardened_and_stop_kills_cgroup():
+    sd = ROOT / "install/files/systemd"
+    for u in ("strong-exec@.service", "strong-arch-claude.service", "strong-arch-gpt.service", "strong-voice.service"):
+        t = (sd / u).read_text()
+        for line in ("KillMode=control-group", "ProtectProc=invisible", "ProtectHome=yes", "ProtectSystem=strict",
+                     "NoNewPrivileges=yes", "PrivateTmp=yes", "MemoryMax=", "CPUQuota=", "TasksMax=", "RuntimeMaxSec=",
+                     "InaccessiblePaths=-/etc/strong/secrets"):
+            assert line in t, (u, line)
+        assert "IPAddressDeny=any" in t or "PrivateNetwork=yes" in t
+        assert "LoadCredential" not in t                       # ключи GitHub/Telegram — только у ядра
+    exec_unit = (sd / "strong-exec@.service").read_text()
+    assert "StandardInput=file:/etc/strong/secrets/claude_oauth_token" in exec_unit
+    assert "BindReadOnlyPaths=/opt/strong/etc/claude-exec:/etc/claude-code" in exec_unit
+    core = (sd / "strong-core.service").read_text()
+    assert "LoadCredential=github_token:" in core and "STRONG_MODE=launch" in core
+    assert "claude_oauth_token" not in core
+    rules = (ROOT / "install/files/50-strong.rules").read_text()
+    assert 'subject.user == "strong-core"' in rules and '(verb == "start" || verb == "stop")' in rules
+    assert "strong-core" not in rules.split("test(unit)")[0].split("/^")[1]   # ядро не управляет собой
+
+
+def test_network_rules_per_role():
+    nft = (ROOT / "install/files/strong.nft").read_text()
+    proxy = json.loads((ROOT / "install/files/proxy.json").read_text())
+    ports = {p["port"]: p["allow"] for p in proxy["ports"]}
+    assert ports[3128] == ["api.anthropic.com"] and ports[3129] == ["api.anthropic.com"]
+    assert set(ports[3130]) == {"chatgpt.com", "auth.openai.com"}
+    assert set(ports[3131]) == {"api.telegram.org", "api.github.com", "github.com"}
+    assert 'meta skuid { "strong-exec1", "strong-exec2", "strong-exec3" } ip daddr 127.0.0.1 tcp dport 3128 accept' in nft
+    assert 'meta skuid "strong-voice" counter drop' in nft
+    for u in ("strong-core", "strong-hermes", "strong-arch-gpt", "strong-arch-claude", "strong-proxy"):
+        assert f'meta skuid "{u}" counter drop' in nft
+
+
+def test_privacy_finds_owner_text_and_contacts():
+    owner = ["сделай калькулятор теоретического веса металлопроката для листа"]
+    assert "текст сообщения владельца" in privacy.problems(
+        "вот: сделай калькулятор теоретического веса металлопроката для листа", owner, [], hostname="")
+    assert privacy.problems("функция sheet(t, w, l) считает вес", owner, [], hostname="") == []
+    assert "личное слово из настройки" in privacy.problems("просил Тестоев", [], ["Тестоев"], hostname="")
+    assert privacy.problems("сервер srv-test-host упал", [], [], hostname="srv-test-host")

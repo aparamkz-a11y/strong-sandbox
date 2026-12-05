@@ -2,6 +2,12 @@
 """Технические хуки облачных сеансов STRONG. Только стандартная библиотека + git + openssl.
 
 Режимы (аргумент командной строки):
+  local   — ЗАПУСК-1, PreToolUse ролей на сервере STRONG (подключается управляемыми настройками
+            Claude Code, файл root). Флаг читается из локального файла ядра (STRONG_FLAG_FILE),
+            подпись проверяется открытым ключом из каталога root (STRONG_PUBKEY_FILE). Задача и
+            запуск — из окружения юнита (STRONG_TASK_ID, STRONG_GEN); роль architect работает при
+            любом «ИДИ» без «СТОП». Проверка — перед каждым действием, без памяти о прошлой.
+            Каждое решение дописывается в журнал действий (STRONG_ACTION_LOG, только дописывание).
   session — SessionStart: сообщает, что хуки активны.
   claim   — UserPromptSubmit: если в задании есть STRONG_TASK_ID=... и STRONG_GEN=..., проверяет, что флаг
             разрешает эту задачу и это поколение запуска, и атомарно закрепляет её за сеансом веткой
@@ -46,7 +52,7 @@ FETCH_TRIES = 2       # одна повторная попытка: секунд
 FETCH_TIMEOUT = 12
 # Свой срок хука меньше срока из .claude/settings.json (60 и 90 с): выйти с кодом 2 раньше,
 # чем Claude Code прервёт хук по времени.
-BUDGET = {"pretool": 45, "claim": 75, "session": 20}
+BUDGET = {"pretool": 45, "claim": 75, "session": 20, "local": 20}
 CLOCK_SKEW = 60
 FLAG_REF = "refs/heads/strong-flag"
 TASK_RE = re.compile(r"STRONG_TASK_ID=([A-Za-z0-9][A-Za-z0-9-]{2,39})")
@@ -69,7 +75,12 @@ def repo_name() -> str:
     return "/".join(parts[-2:]) if len(parts) >= 2 else url
 
 
+LOCAL_STATE: str | None = None    # режим local: без git в рабочей папке роли
+
+
 def state_path() -> str:
+    if LOCAL_STATE:
+        return LOCAL_STATE
     key = hashlib.sha256((os.getcwd() + repo_name()).encode()).hexdigest()[:12]
     return os.path.join(tempfile.gettempdir(), f"strong-guard-{key}.json")
 
@@ -147,6 +158,8 @@ def check_flag_text(text: str, pubkey_pem: str, repo: str, now: int, min_seq: in
         return False, "неизвестное состояние", seq, exp
     if exp <= now:
         return False, "разрешение истекло", seq, exp
+    if task == "*":
+        return True, "ИДИ", seq, exp      # архитектор: только «ИДИ» без «СТОП»
     if task is None or tasks.get(task) != gen:
         return False, "задача или поколение запуска не разрешены", seq, exp
     return True, "ИДИ", seq, exp
@@ -283,6 +296,65 @@ def mode_session() -> None:
     sys.exit(0)
 
 
+def action_log(record: dict) -> None:
+    path = os.environ.get("STRONG_ACTION_LOG", "")
+    if not path:
+        return
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+        try:
+            os.write(fd, (json.dumps(record, ensure_ascii=False) + "\n").encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def mode_local() -> None:
+    """ЗАПУСК-1: локальный подписанный флаг. Любая неясность — запрет (код 2)."""
+    global LOCAL_STATE
+    LOCAL_STATE = os.path.join(tempfile.gettempdir(), "strong-guard-local.json")
+    try:
+        data = json.load(sys.stdin)
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    tool = str(data.get("tool_name") or "")
+    tin = data.get("tool_input") if isinstance(data.get("tool_input"), dict) else {}
+    what = str(tin.get("command") or tin.get("file_path") or tin.get("pattern") or "")[:200]
+    role = os.environ.get("STRONG_ROLE", "")
+    task = os.environ.get("STRONG_TASK_ID", "")
+    try:
+        gen = int(os.environ.get("STRONG_GEN", ""))
+    except ValueError:
+        gen = None
+    now = int(time.time())
+    ok, reason = False, "нет задачи STRONG"
+    if role in ("arch", "exec") and TASK_RE.fullmatch(f"STRONG_TASK_ID={task}") and (role == "arch" or gen):
+        try:
+            with open(os.environ["STRONG_PUBKEY_FILE"], encoding="utf-8") as f:
+                pub = f.read()
+            with open(os.environ["STRONG_FLAG_FILE"], encoding="utf-8") as f:
+                text = f.read()
+        except Exception:
+            ok, reason = False, "нет флага ядра или открытого ключа"
+        else:
+            st = load_state()
+            ok, reason, seq, _ = check_flag_text(text, pub, os.environ.get("STRONG_REPO", ""), now,
+                                                 int(st.get("max_seq", 0)), "*" if role == "arch" else task, gen)
+            if seq is not None and (ok or reason in ("СТОП владельца", "задача или поколение запуска не разрешены")):
+                st["max_seq"] = max(int(st.get("max_seq", 0)), seq)
+                save_state(st)
+    action_log({"ts": now, "role": role, "task": task, "gen": gen, "tool": tool, "what": what,
+                "decision": "разрешено" if ok else "запрещено", "reason": reason})
+    log(f"local {tool}: {reason}")
+    if not ok:
+        block(f"STRONG: действие запрещено ({reason}). Ничего не меняй. Заверши работу и сообщи: "
+              f"«Остановлено флагом STRONG: {reason}».")
+    sys.exit(0)
+
+
 def _out_of_time(signum, frame):
     raise TimeoutError("хук не уложился во время")
 
@@ -294,7 +366,7 @@ def main() -> None:
         if hasattr(signal, "SIGALRM"):
             signal.signal(signal.SIGALRM, _out_of_time)
             signal.alarm(BUDGET.get(mode, 20))
-        {"pretool": mode_pretool, "claim": mode_claim, "session": mode_session}.get(
+        {"pretool": mode_pretool, "claim": mode_claim, "session": mode_session, "local": mode_local}.get(
             mode, lambda: block("STRONG: неизвестный режим хука"))()
     except SystemExit:
         raise

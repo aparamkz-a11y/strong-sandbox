@@ -1,26 +1,55 @@
-"""Настройки ядра. Секреты берутся только из окружения (секреты Codespaces), в файлы не пишутся."""
+"""Настройки ядра.
+
+Два режима (STRONG_MODE):
+- cloud  — этап А: исполнитель — облачная задача Claude Code; секреты из окружения (Codespaces).
+           Режим по умолчанию: старые данные, тесты и сценарии работают как раньше.
+- launch — ЗАПУСК-1: сервер STRONG, роли — отдельные пользователи Linux и юниты systemd;
+           секреты ядро получает от systemd (LoadCredential → $CREDENTIALS_DIRECTORY), а не из окружения.
+
+Модели и потолки — настройкой (окружение юнита из /etc/strong/core.env), не кодом.
+"""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+MODE = os.environ.get("STRONG_MODE", "cloud")
+LAUNCH = MODE == "launch"
+
 STATE = Path(os.environ.get("STRONG_STATE", Path.home() / ".strong-local"))
 DB_PATH = STATE / "core.sqlite"
 DBOS_PATH = STATE / "dbos.sqlite"
-FLAG_PRIVATE = STATE / "flag_private.pem"
 FLAG_REPO_DIR = STATE / "flagrepo"
-CORE_KEY_FILE = STATE / "core_api_key"        # ключ для инструментов Стронга (MCP) → ядро
-HERMES_KEY_FILE = STATE / "hermes_api_key"    # ключ ядра → API Hermes
 PAIR_CODE_FILE = STATE / "pair_code"
 LOG_FILE = STATE / "core.log"
+CRED_DIR = Path(os.environ["CREDENTIALS_DIRECTORY"]) if os.environ.get("CREDENTIALS_DIRECTORY") else None
 
-REPO = os.environ.get("GITHUB_REPOSITORY", "")            # owner/name, задаёт Codespaces
-GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")          # токен Codespaces на этот репозиторий
+
+def _secret_path(name: str, default: Path) -> Path:
+    """Секретный файл: из каталога systemd credentials, если он есть и в нём есть такой файл."""
+    if CRED_DIR and (CRED_DIR / name).exists():
+        return CRED_DIR / name
+    return default
+
+
+def _cred(name: str, env: str) -> str:
+    if CRED_DIR and (CRED_DIR / name).exists():
+        return (CRED_DIR / name).read_text().strip()
+    return os.environ.get(env, "")
+
+
+FLAG_PRIVATE = _secret_path("flag_private.pem", STATE / "flag_private.pem")
+CORE_KEY_FILE = _secret_path("core_api_key", STATE / "core_api_key")      # инструменты Стронга (MCP) → ядро
+HERMES_KEY_FILE = _secret_path("hermes_api_key", STATE / "hermes_api_key")  # ядро → API Hermes
+
+REPO = os.environ.get("GITHUB_REPOSITORY", "")            # owner/name
+GITHUB_TOKEN = _cred("github_token", "GITHUB_TOKEN")
 GITHUB_API = os.environ.get("STRONG_GITHUB_API", "https://api.github.com")
 GIT_REMOTE = os.environ.get("STRONG_GIT_REMOTE", f"https://github.com/{REPO}.git")
 
-TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_TOKEN = _cred("telegram_token", "TELEGRAM_BOT_TOKEN")
 TELEGRAM_API = os.environ.get("STRONG_TELEGRAM_API", "https://api.telegram.org")
+TELEGRAM_FILE_API = os.environ.get("STRONG_TELEGRAM_FILE_API", f"{TELEGRAM_API}/file")
 
 EXECUTOR_URL = os.environ.get("STRONG_EXECUTOR_URL", "")
 EXECUTOR_TOKEN = os.environ.get("STRONG_EXECUTOR_TOKEN", "")
@@ -39,6 +68,48 @@ RESULT_WAIT_SEC = int(os.environ.get("STRONG_RESULT_WAIT_SEC", 60 * 60))
 POLL_SEC = int(os.environ.get("STRONG_POLL_SEC", 30))
 TG_LONGPOLL_SEC = int(os.environ.get("STRONG_TG_LONGPOLL_SEC", 25))
 HISTORY_TURNS = 20
+
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+# ---------------------------------------------------------------- ЗАПУСК-1 (режим launch)
+# Модели ролей. Пустая модель архитектора GPT — модель Codex по умолчанию для подписки.
+MODEL_EXEC = os.environ.get("STRONG_MODEL_EXEC", "sonnet")
+MODEL_ARCH_CLAUDE = os.environ.get("STRONG_MODEL_ARCH_CLAUDE", "opus")
+MODEL_ARCH_GPT = os.environ.get("STRONG_MODEL_ARCH_GPT", "")
+
+# Потолки (решение исполнителя ЗАПУСК-1, записано в отчёте). Лимит 6 задач в сутки не меняется.
+MAX_ARCH_CALLS_PER_DAY = _int("STRONG_MAX_ARCH_CALLS_PER_DAY", 60)   # обращения к архитекторам
+MAX_ARCH_CALLS_PER_TASK = _int("STRONG_MAX_ARCH_CALLS_PER_TASK", 16)
+COUNCIL_ROUNDS = 2              # раунды совета (решение владельца)
+REWORK_ROUNDS = 2               # круги доработки (решение владельца)
+APPROVAL_WAIT_SEC = _int("STRONG_APPROVAL_WAIT_SEC", 24 * 3600)
+ARCH_TIMEOUT_SEC = _int("STRONG_ARCH_TIMEOUT_SEC", 15 * 60)
+EXEC_TIMEOUT_SEC = _int("STRONG_EXEC_TIMEOUT_SEC", 40 * 60)
+VOICE_TIMEOUT_SEC = _int("STRONG_VOICE_TIMEOUT_SEC", 5 * 60)
+VOICE_MAX_SEC = 300             # голосовые длиннее 5 минут не расшифровываются
+CI_WAIT_SEC = _int("STRONG_CI_WAIT_SEC", 15 * 60)
+LIMIT_WAIT_SEC = _int("STRONG_LIMIT_WAIT_SEC", 30 * 60)   # шаг ожидания сброса лимита подписки
+LIMIT_MAX_WAIT_SEC = _int("STRONG_LIMIT_MAX_WAIT_SEC", 26 * 3600)
+
+# Пути, которые исполнитель может менять по умолчанию; и пути, которые не разрешаются никогда.
+DEFAULT_ALLOWED = ("sandbox/", "tests/sandbox/", "strong-report/")
+FORBIDDEN = (".claude/", ".github/", ".strong/", "core/", "bin/", "hermes/", "routines/", "install/",
+             "voice/", ".devcontainer/")
+
+# Как ядро запускает роли: «systemd» на сервере; в тестах — адрес поддельного запускателя.
+RUNNER = os.environ.get("STRONG_RUNNER", "systemd")
+JOBS_DIR = Path(os.environ.get("STRONG_JOBS_DIR", "/var/lib/strong/jobs"))
+OUT_DIR = Path(os.environ.get("STRONG_OUT_DIR", "/var/lib/strong/out"))
+LOCAL_FLAG = Path(os.environ["STRONG_LOCAL_FLAG"]) if os.environ.get("STRONG_LOCAL_FLAG") else None
+CORE_REPO_DIR = STATE / "repo"
+# Слова, которых не должно быть в GitHub (имя владельца и т. п.). Только в настройке сервера, не в коде.
+PRIVATE_WORDS = [w.strip() for w in os.environ.get("STRONG_PRIVATE_WORDS", "").split(",") if w.strip()]
 
 
 def read_secret_file(path: Path) -> str:

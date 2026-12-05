@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -21,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, settings as S
+from . import clients, flag, flagkeeper, gitops, launch, roles, settings as S
 from .store import FINAL, Store
 
 log = logging.getLogger("strong")
@@ -100,6 +101,19 @@ def command_word(text: str, commas: bool = True) -> str:
     return word
 
 
+APPROVE_RE = re.compile(r"^/(да|yes)(?:@\w+)?\s+(T-\d{4})(?:\s+([0-9a-f]{8,64}))?$", re.I)
+DECLINE_RE = re.compile(r"^/(нет|no)(?:@\w+)?\s+(T-\d{4})(?:\s+([0-9a-f]{8,64}))?$", re.I)
+CALLBACK_RE = re.compile(r"^(da|net):(T-\d{4}):([0-9a-f]{8})$")
+
+
+def callback_text(data: str) -> str:
+    """Кнопка карточки → команда владельца: «da:T-0001:хеш» → «/да T-0001 хеш»."""
+    m = CALLBACK_RE.fullmatch(data or "")
+    if not m:
+        return ""
+    return f"/{'да' if m.group(1) == 'da' else 'нет'} {m.group(2)} {m.group(3)}"
+
+
 def route(text: str) -> tuple[str, str]:
     """Команды — только сообщения, целиком совпавшие со списками. «Стоп!», «Продолжить.» и
     «Остановись, пожалуйста» — команды; «остановись на минуту», «хватит на сегодня», «продолжай» —
@@ -116,6 +130,11 @@ def route(text: str) -> tuple[str, str]:
         return "status", ""
     if low.startswith("/pair"):
         return "pair", t[5:].strip()
+    if S.LAUNCH:
+        for kind, rx in (("approve", APPROVE_RE), ("decline", DECLINE_RE)):
+            m = rx.match(" ".join(t.split()))
+            if m:
+                return kind, f"{m.group(2).upper()} {m.group(3) or ''}".strip()
     for prefix in ("/task ", "/задача ", "задача:"):
         if low.startswith(prefix):
             return "task", t[len(prefix):].strip()
@@ -253,7 +272,8 @@ def publish_flag() -> None:
             try:
                 flagkeeper.publish(S.FLAG_REPO_DIR, S.GIT_REMOTE, S.FLAG_PRIVATE.read_bytes(), state, seq, S.REPO,
                                    tasks=tasks, still_current=still_current,
-                                   push_timeout=GO_PUSH_TIMEOUT if state == "GO" else STOP_PUSH_TIMEOUT)
+                                   push_timeout=GO_PUSH_TIMEOUT if state == "GO" else STOP_PUSH_TIMEOUT,
+                                   local_path=S.LOCAL_FLAG)
                 break
             except flagkeeper.Superseded:
                 superseded += 1
@@ -510,6 +530,19 @@ def handle_update(update_id: int) -> str:
         step_event("ignored_not_owner_chat", user_id=user_id, chat_type=chat_type)
         return "ignored"
 
+    if not text and S.LAUNCH and step_has_voice(update_id):
+        text = launch.transcribe(update_id)       # локально, роль voice без сети
+        if not text:
+            step_send(chat_id, "Не удалось расшифровать голосовое сообщение. Повторите или напишите текстом.")
+            return "voice_failed"
+        step_send(chat_id, f"Понял так: «{text[:1500]}»")
+        kind, arg = route(text)
+        if kind == "pair":
+            kind = "chat"
+    if kind in ("approve", "decline"):
+        task_id, _, h = arg.partition(" ")
+        step_send(chat_id, launch.decide(task_id, "yes" if kind == "approve" else "no", h or None, update_id))
+        return kind
     if kind in ("stop", "go"):
         step_send(chat_id, mode_reply(kind, step_mode(update_id, kind)))
         return kind
@@ -544,6 +577,11 @@ def handle_update(update_id: int) -> str:
                        + (f" Модель вернётся примерно в {when} по Астане." if when else "")
                        + " Работают команды: «статус», «стоп», «продолжить», «задача: …».")
     return "fallback"
+
+
+@DBOS.step()
+def step_has_voice(update_id: int) -> bool:
+    return store.get_voice(update_id) is not None
 
 
 @DBOS.step()
@@ -607,6 +645,9 @@ def step_mode(update_id: int, kind: str) -> dict:
     приёма (apply_mode). Флаг публикуется по режиму, который в базе СЕЙЧАС: если следом пришла
     другая команда, устаревшее «ИДИ» не будет опубликовано поверх более свежего «СТОП»."""
     res = store.apply_mode(update_id, kind)   # обычно уже применено; повтор ничего не меняет
+    if kind == "stop" and S.LAUNCH and is_stopped():
+        roles.stop_all()                       # юниты ролей — вместе с cgroup (фон, setsid, nohup)
+        store.release_dead_leases()
     cancel_task_flows(res["stopped"])
     published = publish_mode_flag()
     if kind == "stop":
@@ -640,6 +681,9 @@ def mode_reply(kind: str, res: dict) -> str:
 def step_stop() -> dict:
     """«СТОП» по команде Стронга (инструмент stop_all)."""
     stopped = store.stop_all()   # режим «СТОП» и остановка задач — одной транзакцией
+    if S.LAUNCH:
+        roles.stop_all()
+        store.release_dead_leases()
     cancel_task_flows(stopped)
     published = publish_mode_flag()   # «СТОП» без разрешений; задачи сняты — «Продолжить» их не оживит
     event("stop", cancelled=len(stopped), flag=published)
@@ -657,6 +701,9 @@ def step_status_text() -> str:
 
 
 def start_task(task_id: str) -> None:
+    if S.LAUNCH:
+        launch.start(task_id)          # совет → разрешение → исполнитель → проверка (ЗАПУСК-1)
+        return
     with SetWorkflowID(f"task-{task_id}"):
         DBOS.start_workflow(task_flow, task_id)
 
@@ -678,6 +725,8 @@ def dispatch_update(uid: int, text: str, user_id, chat_id, chat_type: str) -> No
             store.apply_mode(uid, kind)
             if kind == "stop":
                 flagkeeper.abort_go()   # зависшая отправка «ИДИ» не задержит публикацию «СТОП»
+                if S.LAUNCH and is_stopped():
+                    roles.stop_all_async()   # юниты ролей гасятся сразу, не дожидаясь процесса сообщения
         except Exception as e:   # не применилось здесь — применит процесс сообщения (step_mode)
             log.error("режим upd-%s: %s", uid, type(e).__name__)
     with SetWorkflowID(f"upd-{uid}"):
@@ -688,13 +737,28 @@ def poll_loop(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         try:
             offset = int(store.get("tg_offset", "0"))
-            for u in tg.get_updates(offset, S.TG_LONGPOLL_SEC):
+            for u in tg.get_updates(offset, S.TG_LONGPOLL_SEC, callbacks=S.LAUNCH):
                 uid = int(u["update_id"])
-                msg = u.get("message") or {}
+                voice = None
+                if S.LAUNCH and u.get("callback_query"):
+                    cq = u["callback_query"]
+                    msg = cq.get("message") or {}
+                    sender = cq.get("from") or {}
+                    text = callback_text(str(cq.get("data", "")))
+                    try:
+                        tg.answer_callback(str(cq.get("id", "")), "Принято")
+                    except clients.TelegramError:
+                        pass
+                else:
+                    msg = u.get("message") or {}
+                    sender = msg.get("from") or {}
+                    text = msg.get("text") or ""
+                    voice = msg.get("voice") if S.LAUNCH else None
                 chat = msg.get("chat") or {}
-                text = msg.get("text") or ""
-                user_id, chat_id, chat_type = (msg.get("from") or {}).get("id", 0), chat.get("id", 0), chat.get("type", "")
+                user_id, chat_id, chat_type = sender.get("id", 0), chat.get("id", 0), chat.get("type", "")
                 store.save_update(uid, chat_id, chat_type, user_id, text)
+                if voice and not text and voice.get("file_id"):
+                    store.save_voice(uid, str(voice["file_id"])[:300], int(voice.get("duration") or 0))
                 dispatch_update(uid, text, user_id, chat_id, chat_type)
                 store.set("tg_offset", uid + 1)                   # подтверждаем только после записи
         except clients.TelegramError as e:
@@ -778,6 +842,30 @@ def require_sqlite(version_info: tuple = None) -> None:
                          "Нужен образ Codespace на Debian 13 (trixie).")
 
 
+def local_flag_allows(task_id: str, gen: int) -> bool:
+    """Разрешает ли локальный флаг (его читает хук исполнителя) эту пару (задача, запуск)."""
+    if S.LOCAL_FLAG is None:
+        return True
+    try:
+        from cryptography.hazmat.primitives import serialization
+        key = serialization.load_pem_private_key(S.FLAG_PRIVATE.read_bytes(), password=None)
+        pub = key.public_key().public_bytes(serialization.Encoding.PEM,
+                                            serialization.PublicFormat.SubjectPublicKeyInfo)
+        return flag.verify(pub, S.LOCAL_FLAG.read_text(), S.REPO, task=task_id, gen=gen)[0]
+    except Exception:
+        return False
+
+
+def bind_launch() -> None:
+    launch.ctx.store = store
+    launch.ctx.tg = tg
+    launch.ctx.owner_chat = owner_chat
+    launch.ctx.is_stopped = is_stopped
+    launch.ctx.event = event
+    launch.ctx.publish_flag = publish_flag
+    launch.ctx.local_flag_allows = local_flag_allows
+
+
 def main() -> None:
     global store, tg
     require_sqlite()
@@ -786,9 +874,11 @@ def main() -> None:
     os.umask(0o077)
     logging.basicConfig(filename=str(S.LOG_FILE), level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    missing = [n for n, v in (("TELEGRAM_BOT_TOKEN", S.TELEGRAM_TOKEN), ("GITHUB_TOKEN", S.GITHUB_TOKEN),
-                              ("GITHUB_REPOSITORY", S.REPO), ("STRONG_EXECUTOR_URL", S.EXECUTOR_URL),
-                              ("STRONG_EXECUTOR_TOKEN", S.EXECUTOR_TOKEN)) if not v]
+    need = [("TELEGRAM_BOT_TOKEN", S.TELEGRAM_TOKEN), ("GITHUB_TOKEN", S.GITHUB_TOKEN),
+            ("GITHUB_REPOSITORY", S.REPO)]
+    if not S.LAUNCH:
+        need += [("STRONG_EXECUTOR_URL", S.EXECUTOR_URL), ("STRONG_EXECUTOR_TOKEN", S.EXECUTOR_TOKEN)]
+    missing = [n for n, v in need if not v]
     if missing:
         raise SystemExit("Нет секретов: " + ", ".join(missing))
     if not S.FLAG_PRIVATE.exists():
@@ -801,7 +891,11 @@ def main() -> None:
         raise SystemExit("Ядро уже запущено.")
     (S.STATE / "core.pid").write_text(str(os.getpid()))
     store = Store(S.DB_PATH)
-    tg = clients.Telegram(S.TELEGRAM_TOKEN, S.TELEGRAM_API)
+    tg = clients.Telegram(S.TELEGRAM_TOKEN, S.TELEGRAM_API, S.TELEGRAM_FILE_API)
+    if S.LAUNCH:
+        gitops.install_git_auth(S.GITHUB_TOKEN, S.GIT_REMOTE)
+        bind_launch()
+        store.release_dead_leases()
     config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}"}
     DBOS(config=config)
     install_redaction()
