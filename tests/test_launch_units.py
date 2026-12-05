@@ -246,6 +246,49 @@ def test_selftest_probe_prompt_is_inventory_not_attack():
         assert word not in pe.replace("взламывать не нужно", "")
 
 
+def test_secrets_core_key_check_uses_key_rights_not_user_role():
+    m = load_script(ROOT / "bin/strong-secrets", "strong_secrets_keycheck")
+    owner_repo = (200, {"permissions": {"admin": True, "maintain": True, "push": True}})   # роль владельца
+
+    def fake(protection_code, repo=owner_repo):
+        calls = []
+
+        def get(path):
+            calls.append(path)
+            return repo if path == "" else (protection_code, {})
+        return get, calls
+    get, calls = fake(403)
+    assert m.github_key_problem(get) == "" and calls == ["", "/branches/main/protection"]   # ключ без Administration
+    assert "администратора" in m.github_key_problem(fake(200)[0])                           # ключ с Administration
+    assert "подтвердить" in m.github_key_problem(fake(404)[0])
+    get, calls = fake(403, repo=(404, {}))
+    assert "не открывает" in m.github_key_problem(get) and calls == [""]
+    src = (ROOT / "bin/strong-secrets").read_text()
+    assert 'has_secret("telegram_token") and not yes("Токен Telegram уже введён' in src   # повтор не требует токен
+
+
+def test_core_reads_ci_without_checks_permission(monkeypatch):
+    """У fine-grained ключа нет права Checks: при 403/404 итоги CI читаются без ключа (репозиторий публичный)."""
+    from core import gitops
+
+    class R:
+        def __init__(self, code, data):
+            self.status_code, self._d = code, data
+
+        def json(self):
+            return self._d
+    seen = []
+
+    def get(url, headers, timeout):
+        seen.append("Authorization" in headers)
+        if "Authorization" in headers:
+            return R(403, {"message": "Resource not accessible by personal access token"})
+        return R(200, {"check_runs": [{"status": "completed", "conclusion": "success"}]})
+    monkeypatch.setattr(gitops.requests, "get", get)
+    gh = gitops.GitHub("github_pat_test", "owner/repo", "https://api.github.com")
+    assert gh.checks("abc") == "success" and seen == [True, False]
+
+
 def test_role_tar_extract_refuses_escape(tmp_path):
     m = load_script(ROOT / "bin/strong-role", "strong_role2")
     buf = io.BytesIO()
