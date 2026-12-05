@@ -110,7 +110,9 @@ def abort_go() -> bool:
     что GitHub уже принял: в этом случае следом уходит «СТОП» с бо́льшим номером."""
     with _inflight_lock:
         rec = _inflight
-        if rec and rec["state"] == "GO" and rec["proc"].poll() is None:
+        # returncode, а не poll(): poll() из другого потока делает waitpid одновременно с communicate()
+        # в потоке отправки — гонка в subprocess (в CI на Python 3.13: «int() … not 'NoneType'»)
+        if rec and rec["state"] == "GO" and rec["proc"].returncode is None:
             rec["aborted"] = True
             _kill(rec["proc"])
             return True
