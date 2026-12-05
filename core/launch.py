@@ -190,7 +190,8 @@ def step_role_poll(task_id: str, job_id: str, slot: str) -> dict:
         st.release(job_id)
         usage = out.get("usage") or {}
         st.log(task_id, "роль ответила", job=job_id, ok=bool(out.get("ok")), error=out.get("error"),
-               model=out.get("model"), seconds=out.get("seconds"), usage=usage)
+               model=out.get("model"), seconds=out.get("seconds"), usage=usage,
+               denials=(out.get("denials") or [])[:20])
         st.card_append(task_id, "usage_log", {"job": job_id, "model": out.get("model"), "usage": usage,
                                               "seconds": out.get("seconds")})
         return {"state": "done", "out": {k: out.get(k) for k in

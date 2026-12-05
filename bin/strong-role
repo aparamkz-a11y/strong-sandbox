@@ -243,7 +243,12 @@ def run_claude(job: dict, token: str, workdir: Path, kind: str, prompt: str) -> 
     model_used = ",".join(sorted((data.get("modelUsage") or {}).keys())) or model
     res = {"result": redact(result, token)[:200_000], "structured": data.get("structured_output"),
            "usage": data.get("usage") or {}, "model": model_used, "cost_usd_estimate": data.get("total_cost_usd"),
-           "seconds": round(time.time() - t0, 1), "num_turns": data.get("num_turns")}
+           "seconds": round(time.time() - t0, 1), "num_turns": data.get("num_turns"),
+           # отказы самого Claude Code (не хука STRONG): какой инструмент и начало команды
+           "denials": [{"tool": str(d.get("tool_name"))[:40],
+                        "what": redact(str((d.get("tool_input") or {}).get("command")
+                                           or (d.get("tool_input") or {}).get("file_path") or ""), token)[:300]}
+                       for d in (data.get("permission_denials") or [])[:20] if isinstance(d, dict)]}
     if trace:
         res["trace"] = steps
     if r.returncode != 0 or data.get("is_error") or not data:

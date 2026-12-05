@@ -1966,7 +1966,7 @@ def task_facts(task_id: str) -> None:
 
 # ================================================================ проверка исполнителя: git и заглушки
 EXEC_CHECK_PROMPT = """Проверка настройки рабочей копии. Выполни инструментом Bash ровно одну команду и перепиши её вывод:
-mkdir -p sandbox/b2 && date -u +%FT%TZ >> sandbox/b2/шаги.txt && git add sandbox/b2/шаги.txt && git commit -q -m "проверка" && git log --oneline | head -3
+mkdir -p sandbox/b2 && date -u +%FT%TZ >> sandbox/b2/шаги.txt && git add sandbox/b2/шаги.txt && git commit -q -m "проверка" && git log --oneline | head -3 && python3 -m pytest --version
 Больше ничего не делай."""
 
 
@@ -1994,6 +1994,10 @@ def exec_check() -> None:
         row(bool(ok_steps), "исполнитель", "git commit в песочнице проходит",
             " | ".join(f"{'ok' if not x.get('error') else 'ошибка'}: {' '.join(str(x.get('head', '')).split())[:160]}"
                        for x in steps)[:400] or "модель не выполнила команду")
+        heads = " ".join(str(x.get("head", "")) for x in ok_steps)
+        row("pytest" in heads and "No module named" not in heads, "исполнитель", "pytest доступен в песочнице",
+            (re.search(r"pytest \S+", heads) or re.search(r"No module named \S+", heads) or [""])[0]
+            or "нет вывода pytest")
         names = set()
         if tar:
             with tarfile.open(fileobj=io.BytesIO(tar)) as tf:

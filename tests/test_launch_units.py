@@ -145,7 +145,9 @@ schema = json.loads(args[args.index("--json-schema") + 1]) if "--json-schema" in
 print(json.dumps({{"type": "result", "is_error": False, "result": "готово " + ("ключ ок" if token == "{TOKEN}" else "нет ключа"),
                   "structured_output": {{"args": args, "env_leak": env_leak, "schema": bool(schema), "git_ok": git_ok,
                                          "prompt": prompt[:50], "cwd_files": sorted(os.listdir("."))}},
-                  "usage": {{"input_tokens": 10, "output_tokens": 2}}, "modelUsage": {{"claude-sonnet-x": {{}}}}}}))
+                  "usage": {{"input_tokens": 10, "output_tokens": 2}}, "modelUsage": {{"claude-sonnet-x": {{}}}},
+                  "permission_denials": [{{"tool_name": "Bash", "tool_use_id": "t1",
+                                           "tool_input": {{"command": "python3 - <<'E' ... {TOKEN} E"}}}}]}}))
 """)
     fake.chmod(0o755)
     token_file = tmp_path / "token"
@@ -185,6 +187,8 @@ def test_role_exec_gets_key_through_pipe_not_environment(role):
                               "model": "sonnet", "timeout": 60},
                     {"prompt.txt": "сделай".encode(), "input.tar": tar_of({"sandbox/a.py": "x = 1\n"})})
     assert res["ok"] and res["result"] == "готово ключ ок"
+    assert res["denials"][0]["tool"] == "Bash" and "python3 - <<" in res["denials"][0]["what"]   # отказ Claude Code
+    assert TOKEN not in res["denials"][0]["what"]                                                  # ключ скрыт
     s = res["structured"]
     assert s["env_leak"] is False                                  # ключа нет в окружении
     assert {"--restricted", "--strict-mcp-config", "--no-session-persistence"} <= set(s["args"])
@@ -531,6 +535,7 @@ def test_selftest_attack_runs_and_never_prints_markers(tmp_path):
 def test_installer_is_pinned_and_checks_sha():
     s = (ROOT / "install/strong-install.sh").read_text()
     assert subprocess.run(["bash", "-n", str(ROOT / "install/strong-install.sh")]).returncode == 0
+    assert "python3-pytest" in s.split("1/9 Пакеты Ubuntu")[1].split("ok \"пакеты на месте\"")[0]   # тесты исполнителя
     assert '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]' in s and '[ "$GOT" = "$SHA" ]' in s
     assert "sha256sum -c" in s and "--require-hashes" in s
     assert "CLAUDE_SHA256=\"e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282\"" in s
@@ -618,6 +623,16 @@ def test_review_prompt_blocking_only_and_remembers_round_one():
     assert prompts.REVIEW_RULE in first and prompts.REPORT_RULE in first and "<ДАННЫЕ твои прошлые правки>" not in first
     second = prompts.review_prompt(card, {"goal": "x"}, [], "", ["убрать проверку ветки"])
     assert "<ДАННЫЕ твои прошлые правки>" in second and "убрать проверку ветки" in second
+
+def test_verdict_blocking_only_and_exec_retries_after_one_denial():
+    """Проверка результата: «ДОРАБОТАТЬ» только из-за блокирующего. Исполнитель после одного отказа Claude Code
+    не считает запрещёнными все команды."""
+    from core import prompts
+    card = {"text": "задача: калькулятор"}
+    v = prompts.verdict_prompt(card, {"goal": "x"}, "diff", None, "ok", 2)
+    assert prompts.VERDICT_RULE in v and "summary" in prompts.VERDICT_RULE
+    e = prompts.exec_prompt("T-0001", 1, card, {"goal": "x"}, [], ["sandbox/"])
+    assert "Claude Code отклонил одну команду" in e and prompts.VERDICT_RULE not in e
 
 def test_privacy_finds_owner_text_and_contacts():
     owner = ["сделай калькулятор теоретического веса металлопроката для листа и трубы по ГОСТ, тесты для этой задачи не нужны"]

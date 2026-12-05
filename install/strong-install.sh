@@ -89,7 +89,7 @@ fi
 # ---------------------------------------------------------------- 1. пакеты
 say "1/9 Пакеты Ubuntu"
 need=()
-for p in python3-venv bubblewrap socat sqlite3 git curl ca-certificates nftables; do
+for p in python3-venv python3-pytest bubblewrap socat sqlite3 git curl ca-certificates nftables; do
   dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || need+=("$p")
 done
 if [ ${#need[@]} -gt 0 ]; then
