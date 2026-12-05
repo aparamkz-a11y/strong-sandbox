@@ -1,10 +1,6 @@
-import sys
-from pathlib import Path
-
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from sandbox.metal import round_tube_weight, sheet_weight  # noqa: E402
+from sandbox.metal import round_tube_weight, sheet_weight
 
 
 def test_sheet_default():
@@ -42,3 +38,11 @@ def test_tube_invalid(pos, bad):
 def test_tube_wall_too_thick(wall):
     with pytest.raises(ValueError):
         round_tube_weight(57, wall, 1000)
+
+
+@pytest.mark.parametrize("density", [0, -7850])
+def test_invalid_density(density):
+    with pytest.raises(ValueError):
+        sheet_weight(2, 1250, 2500, density)
+    with pytest.raises(ValueError):
+        round_tube_weight(57, 3.5, 1000, density)
