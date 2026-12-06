@@ -1,0 +1,1 @@
+{"task_id": "T-0011", "status": "готово", "summary": "Добавлен калькулятор теоретической массы листа и круглой трубы с проверкой размеров и тестами на контрольные значения.", "files": ["sandbox/metal.py", "tests/sandbox/test_metal.py", "strong-report/T-0011.json"], "tests": "python3 -m pytest -q tests/sandbox: 18 passed"}
