@@ -599,9 +599,10 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
             body = f"Создано ядром STRONG. Задача {task_id}, запуск {gen}. Отчёт: `{rep_path}`."
     message = f"STRONG {task_id}: запуск {gen}"
     try:
-        sha = gitops.commit_and_push(task_id, base_sha, ch, message, finished, card.get("pushed_sha"))
+        sha = gitops.commit_and_push(task_id, base_sha, ch, message, finished, card.get("pushed_sha"),
+                                     may_retry=lambda: not ctx.is_stopped())
     except gitops.GitError as e:
-        ctx.event("push_error", task_id=task_id, error=str(e)[:300])
+        ctx.event("push_error", task_id=task_id, error=str(e)[:900])   # начало и конец вывода git
         return {"kind": "error", "why": "push не удался"}
     gh = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API)
     try:

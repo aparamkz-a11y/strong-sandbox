@@ -56,8 +56,13 @@ def git(*args: str, repo: Path | None = None, input: bytes | None = None, timeou
     r = subprocess.run(cmd, input=input, capture_output=True, timeout=timeout,
                        env=dict(os.environ, **(env or {})))
     if r.returncode != 0:
-        raise GitError(f"git {args[0]}: {r.stderr.decode(errors='replace').strip()[:300]}")
+        raise GitError(f"git {args[0]}: {_head_tail(r.stderr.decode(errors='replace').strip())}")
     return r.stdout
+
+
+def _head_tail(text: str, head: int = 150, tail: int = 600) -> str:
+    """Начало и конец вывода git: причину отказа (например «! [remote rejected] …») git пишет в конце."""
+    return text if len(text) <= head + tail else f"{text[:head]} … {text[-tail:]}"
 
 
 def repo() -> Path:
@@ -215,11 +220,16 @@ def compare(base: Tree, result: Tree, extra: list[str]) -> Changes:
 
 
 # ---------------------------------------------------------------- коммит, push, PR
+PUSH_RETRY_SEC = 10                 # пауза перед проверкой ветки после неудачного push
+
+
 def commit_and_push(task_id: str, base_sha: str, ch: Changes, message: str, when: int,
-                    expect_remote: str | None) -> str:
+                    expect_remote: str | None, may_retry=None) -> str:
     """Коммит поверх base_sha и push в claude/strong-launch-<номер>. Дата коммита фиксирована (when):
     повтор шага после сбоя ядра даёт тот же коммит, и push ничего не меняет.
-    expect_remote — какой должна быть ветка на GitHub до push (None — ветки быть не должно)."""
+    expect_remote — какой должна быть ветка на GitHub до push (None — ветки быть не должно).
+    После неудачного push: пауза, и если ветка уже указывает на наш коммит — успех; иначе ещё одна
+    попытка, если may_retry() разрешает (например, нет «СТОП»)."""
     d = repo()
     idx = S.STATE / "core-index"
     env = dict(AUTHOR, GIT_INDEX_FILE=str(idx), GIT_AUTHOR_DATE=f"{when} +0500",
@@ -240,7 +250,18 @@ def commit_and_push(task_id: str, base_sha: str, ch: Changes, message: str, when
     if current != expect_remote:
         raise GitError(f"ветка {branch} на GitHub изменилась без ядра")
     lease = f"--force-with-lease=refs/heads/{branch}:{expect_remote or ''}"
-    git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180)
+    try:
+        git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180)
+    except GitError:
+        time.sleep(PUSH_RETRY_SEC)
+        try:
+            if remote_sha(branch) == commit:
+                return commit                           # GitHub принял, но ответ потерялся
+        except GitError:
+            pass
+        if may_retry is not None and not may_retry():
+            raise
+        git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180)
     return commit
 
 

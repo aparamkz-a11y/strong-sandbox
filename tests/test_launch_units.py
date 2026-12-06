@@ -16,6 +16,7 @@ import tarfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -284,6 +285,86 @@ def test_secrets_core_key_check_uses_key_rights_not_user_role():
     src = (ROOT / "bin/strong-secrets").read_text()
     assert 'has_secret("telegram_token") and not yes("Токен Telegram уже введён' in src   # повтор не требует токен
 
+
+def test_git_error_keeps_head_and_tail_of_output(monkeypatch):
+    """Причину отказа git пишет в конце: ошибка хранит первые 150 и последние 600 символов вывода."""
+    from core import gitops
+    err = ("remote: Create a pull request for 'claude/strong-launch-T-0010' on GitHub by visiting: " + "x" * 900
+           + "\n ! [remote rejected] HEAD -> claude/strong-launch-T-0010 (cannot lock ref)")
+    monkeypatch.setattr(gitops.subprocess, "run",
+                        lambda *a, **k: subprocess.CompletedProcess(a, 1, b"", err.encode()))
+    with pytest.raises(gitops.GitError) as e:
+        gitops.git("push", "origin")
+    msg = str(e.value)
+    assert msg.startswith("git push: remote: Create a pull request") and msg.endswith("(cannot lock ref)")
+    assert "[remote rejected]" in msg and len(msg) < 800
+    assert gitops._head_tail("коротко") == "коротко"                      # короткий вывод — целиком
+
+
+@pytest.fixture
+def push_world(tmp_path, monkeypatch):
+    """Ядро с локальным «GitHub» (bare-репозиторий) и счётчиком попыток push."""
+    from core import gitops
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+    (seed / "README.md").write_text("база\n")
+    env = dict(os.environ, **gitops.AUTHOR)
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", "база"], check=True, env=env)
+    subprocess.run(["git", "-C", str(seed), "push", "-q", str(origin), "main"], check=True)
+    monkeypatch.setattr(gitops.S, "GIT_REMOTE", str(origin))
+    monkeypatch.setattr(gitops.S, "CORE_REPO_DIR", tmp_path / "core-repo")
+    monkeypatch.setattr(gitops.S, "STATE", tmp_path)
+    monkeypatch.setattr(gitops, "PUSH_RETRY_SEC", 0)
+    gitops.fetch()
+    base = gitops.rev("origin/main")
+    real, pushes = gitops.git, []
+
+    def run(task, behaviour, may_retry=None):
+        """behaviour — что делает каждая попытка push: «ok», «lost» (принят, ответ потерян), «fail»."""
+        plan = list(behaviour)
+
+        def fake(*args, **kw):
+            if args and args[0] == "push":
+                how = plan.pop(0)
+                pushes.append(how)
+                if how in ("ok", "lost"):
+                    real(*args, **kw)
+                if how in ("lost", "fail"):
+                    raise gitops.GitError("git push: remote: Create a pull request … (обрыв)")
+                return b""
+            return real(*args, **kw)
+        monkeypatch.setattr(gitops, "git", fake)
+        ch = gitops.Changes(changed={"sandbox/a.py": (b"x = 1\n", False)})
+        try:
+            return gitops.commit_and_push(task, base, ch, f"STRONG {task}", 1796500000, None, may_retry=may_retry)
+        finally:
+            monkeypatch.setattr(gitops, "git", real)
+    return SimpleNamespace(run=run, pushes=pushes, gitops=gitops)
+
+
+def test_push_accepted_but_answer_lost_is_success(push_world):
+    """push упал, но GitHub ветку принял: после паузы ветка указывает на наш коммит — это успех, второго push нет."""
+    sha = push_world.run("T-0010", ["lost"])
+    assert push_world.pushes == ["lost"]
+    assert push_world.gitops.remote_sha("claude/strong-launch-T-0010") == sha
+
+
+def test_push_failed_is_retried_once_and_not_after_stop(push_world):
+    """push не дошёл: ещё одна попытка. Вторая неудача — ошибка. При «СТОП» повтора нет."""
+    g = push_world.gitops
+    sha = push_world.run("T-0011", ["fail", "ok"])
+    assert push_world.pushes == ["fail", "ok"] and g.remote_sha("claude/strong-launch-T-0011") == sha
+    push_world.pushes.clear()
+    with pytest.raises(g.GitError):
+        push_world.run("T-0012", ["fail", "fail"])
+    assert push_world.pushes == ["fail", "fail"] and g.remote_sha("claude/strong-launch-T-0012") is None
+    push_world.pushes.clear()
+    with pytest.raises(g.GitError):
+        push_world.run("T-0013", ["fail", "ok"], may_retry=lambda: False)     # нажат «СТОП»
+    assert push_world.pushes == ["fail"] and g.remote_sha("claude/strong-launch-T-0013") is None
 
 def test_core_reads_ci_without_checks_permission(monkeypatch):
     """У fine-grained ключа нет права Checks: при 403/404 итоги CI читаются без ключа (репозиторий публичный)."""
