@@ -1,0 +1,12 @@
+// STRONG (ЗАПУСК-1): пользователю strong-core можно только включать и гасить юниты ролей.
+// Больше никаких прав на systemd у ядра нет; у ролей — никаких.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" && subject.user == "strong-core") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (/^strong-(exec@[123]|arch-claude|arch-gpt|voice)\.service$/.test(unit) &&
+            (verb == "start" || verb == "stop")) {
+            return polkit.Result.YES;
+        }
+    }
+});

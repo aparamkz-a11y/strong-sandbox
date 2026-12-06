@@ -1,0 +1,3 @@
+faster-whisper==1.2.1
+# PyAV 17+ убрал параметр metadata_errors, который передаёт faster-whisper 1.2.1; 16.0.1 проверен на сервере
+av==16.0.1

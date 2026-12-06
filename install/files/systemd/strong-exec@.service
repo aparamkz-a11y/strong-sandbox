@@ -1,0 +1,45 @@
+[Unit]
+Description=STRONG: исполнитель, слот %i
+Requires=strong-nft.service
+After=strong-nft.service strong-proxy.service
+
+[Service]
+Type=exec
+User=strong-exec%i
+Group=strong-exec%i
+ExecStart=/usr/bin/python3 -I /opt/strong/src/bin/strong-role exec%i
+StandardInput=file:/etc/strong/secrets/claude_oauth_token
+StandardOutput=journal
+StandardError=journal
+WorkingDirectory=/var/lib/strong/home/exec%i
+EnvironmentFile=/etc/strong/roles.env
+Environment=HOME=/var/lib/strong/home/exec%i STRONG_PROXY=http://127.0.0.1:3128 LANG=C.UTF-8
+Environment=STRONG_FLAG_FILE=/run/strong-flag/flag.txt STRONG_PUBKEY_FILE=/etc/strong/flag_pubkey.pem
+Environment=STRONG_ACTION_LOG=/var/log/strong/actions-exec%i.log
+BindReadOnlyPaths=/opt/strong/etc/claude-exec:/etc/claude-code
+ReadWritePaths=/var/lib/strong/home/exec%i /var/lib/strong/out/exec%i /var/log/strong/actions-exec%i.log
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectClock=yes
+ProtectKernelModules=yes
+UMask=0027
+# Без ProtectHostname/ProtectKernelTunables/ProtectKernelLogs: они накрывают части /proc,
+# и ядро не даёт песочнице Claude Code (bwrap) смонтировать свой /proc.
+InaccessiblePaths=-/etc/strong/secrets -/var/lib/strong/core -/home -/root
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryHigh=900M
+MemoryMax=1100M
+CPUQuota=100%
+TasksMax=256
+RuntimeMaxSec=2700
+KillMode=control-group
+TimeoutStopSec=5
+SendSIGKILL=yes

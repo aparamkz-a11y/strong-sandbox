@@ -56,12 +56,31 @@ def _kill(proc: subprocess.Popen) -> None:
         pass
 
 
-def _push(repo_dir: Path, commit: str, state: str, timeout: int, still_current=None) -> None:
+def write_local(path: Path, text: str) -> None:
+    """Локальная копия подписанного флага для хуков ролей на этом сервере (ЗАПУСК-1).
+    Атомарно: временный файл и rename в той же папке; читать могут все, писать — только ядро."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, text.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def _push(repo_dir: Path, commit: str, state: str, timeout: int, still_current=None,
+          local: tuple[Path, str] | None = None) -> None:
     global _inflight
     env = dict(os.environ, **GIT_ENV)
     with _inflight_lock:
         if still_current is not None and not still_current():
             raise Superseded("режим сменился до отправки флага")
+        if local is not None:
+            # Под тем же замком, что проверка режима и abort_go(): «ИДИ», собранный до «СТОП»,
+            # локально уже не запишется поверх «СТОП».
+            write_local(*local)
         proc = subprocess.Popen(["git", "-C", str(repo_dir), "push", "-q", "-f", "origin",
                                  f"{commit}:refs/heads/strong-flag"], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
@@ -102,13 +121,16 @@ def abort_go() -> bool:
 
 def publish(repo_dir: Path, remote: str, private_pem: bytes, state: str, seq: int, repo: str,
             tasks: dict | None = None, now: int | None = None, still_current=None,
-            push_timeout: int = 60) -> str:
+            push_timeout: int = 60, local_path: Path | None = None) -> str:
     """still_current() вызывается непосредственно перед запуском отправки, под замком abort_go():
-    False — режим уже сменился, флаг не отправляется (Superseded)."""
+    False — режим уже сменился, флаг не отправляется (Superseded).
+    local_path — локальная копия флага (ЗАПУСК-1): пишется до отправки в GitHub, так что хуки на
+    сервере видят флаг, даже если GitHub недоступен."""
     ensure_repo(repo_dir, remote)
     text = flag.sign(private_pem, state, seq, repo, tasks=tasks, now=now)
     blob = _git(repo_dir, "hash-object", "-w", "--stdin", stdin=text)
     tree = _git(repo_dir, "mktree", stdin=f"100644 blob {blob}\tflag.txt\n")
     commit = _git(repo_dir, "commit-tree", tree, "-m", f"flag {state} seq {seq}")
-    _push(repo_dir, commit, state, push_timeout, still_current)
+    _push(repo_dir, commit, state, push_timeout, still_current,
+          local=(local_path, text) if local_path is not None else None)
     return text
