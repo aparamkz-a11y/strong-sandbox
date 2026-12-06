@@ -26,7 +26,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from core import flag  # noqa: E402
+from core import flag, prompts  # noqa: E402
 
 OWNER, STRANGER = 111, 999
 REPO = "owner/sandbox"
@@ -544,6 +544,26 @@ def test_continuation_task_builds_on_previous_branch(env):
     assert "def profile" in env["show"]("claude/strong-launch-T-0002", "sandbox/metal.py")
     gpt_prompt = [j for j in W.jobs if j["job"]["job_id"].startswith("T-0002-plan1-gpt")][0]["files"]["prompt.txt"]
     assert "T-0001" in gpt_prompt.decode()                    # архитектор видит прошлую задачу
+    # архитекторы видят код прошлой задачи: снимок для проверки плана и результата — от её ветки
+    base = env["rows"]("SELECT data FROM cards WHERE task_id='T-0002'")
+    base = json.loads(base[0][0])["task_base"]
+
+    def job(prefix):
+        return [j for j in W.jobs if j["job"]["job_id"].startswith(prefix)]
+    for j in job("T-0002-review1-") + job("T-0002-verdict1-"):
+        assert untar(j["files"]["snapshot.tar"]).get("sandbox/metal.py") == first, j["job"]["job_id"]
+        assert first.splitlines()[0] in j["files"]["prompt.txt"].decode()
+    for j in job("T-0002-verdict1-"):
+        assert f"Продолжает T-0001: рабочая копия исполнителя и PR построены ядром поверх её ветки (коммит {base[:12]})" \
+            in j["files"]["prompt.txt"].decode()
+    e = job("T-0002-exec1")[0]["files"]["prompt.txt"].decode()
+    assert f"Задача продолжает T-0001: ядро уже построило твою рабочую копию от вершины её ветки (коммит {base[:12]})" in e
+    assert prompts.CONTINUE_RULE in job("T-0002-plan1-gpt")[0]["files"]["prompt.txt"].decode()
+    # обычная задача — как раньше: снимок от main, строк о продолжении нет
+    for j in job("T-0001-review1-") + job("T-0001-verdict1-"):
+        assert "sandbox/metal.py" not in untar(j["files"]["snapshot.tar"]), j["job"]["job_id"]
+        assert "Продолжает T-" not in j["files"]["prompt.txt"].decode()
+    assert "Задача продолжает" not in job("T-0001-exec1")[0]["files"]["prompt.txt"].decode()
 
 
 def test_continuation_of_unaccepted_task_is_refused(env):

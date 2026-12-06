@@ -39,7 +39,7 @@ def plan_prompt(card: dict, recent: list[dict], snapshot: str, previous: dict | 
         f"{', '.join(S.FORBIDDEN)} не разрешаются никогда.",
         "Если задача продолжает одну из прошлых задач (например, «добавь к тому, что делали в прошлой задаче»), "
         "укажи её номер в continues_task: исполнитель начнёт от её ветки. Иначе — пустая строка.",
-        DATA_RULE, PRIVACY_RULE, REPORT_RULE,
+        CONTINUE_RULE, DATA_RULE, PRIVACY_RULE, REPORT_RULE,
         "Ответ — только JSON по схеме: goal, steps, files, keep_out, risks, criteria (проверяемые), "
         "continues_task, owner_questions (только то, что решает владелец), cost_estimate. Пиши по-русски.",
         block("задача", card.get("text", "")),
@@ -51,6 +51,11 @@ def plan_prompt(card: dict, recent: list[dict], snapshot: str, previous: dict | 
                   block("прошлый план", previous), block("правки Claude", edits)]
     return "\n\n".join(parts)
 
+
+CONTINUE_RULE = (
+    "Если задача продолжает прошлую, рабочую копию исполнителя и PR строит ядро от вершины её ветки. "
+    "У исполнителя нет сети и удалённого репозитория: не планируй шаги «найти/получить ветку», «git fetch», "
+    "«доказать предка» — это гарантирует ядро.")
 
 VERDICT_RULE = (
     "«ДОРАБОТАТЬ» — только из-за блокирующего: результат не решает задачу или не проходит критерии плана, "
@@ -72,7 +77,7 @@ def review_prompt(card: dict, plan: dict, recent: list[dict], snapshot: str,
         "Ты — архитектор Claude системы STRONG. Архитектор GPT прислал план задачи для исполнителя в публичной "
         "песочнице. Проверь: решает ли план задачу, проверяемы ли критерии, не трогает ли лишнего, верно ли "
         "указано продолжение прошлой задачи, нет ли рисков безопасности.",
-        DATA_RULE, PRIVACY_RULE, REPORT_RULE, REVIEW_RULE,
+        CONTINUE_RULE, DATA_RULE, PRIVACY_RULE, REPORT_RULE, REVIEW_RULE,
         "Ответ — только JSON: agree (true, если план можно отдавать владельцу на разрешение как есть), "
         "edits (конкретные правки, если не согласен), position (твоя позиция для владельца, не больше 3 строк).",
         block("задача", card.get("text", "")),
@@ -105,6 +110,10 @@ def exec_prompt(task_id: str, gen: int, card: dict, plan: dict, remarks: list[st
         block("задача", card.get("text", "")),
         block("одобренный план", plan),
     ]
+    if card.get("continues"):
+        parts.insert(2, f"Задача продолжает {card['continues']}: ядро уже построило твою рабочую копию от вершины её "
+                        f"ветки (коммит {(card.get('task_base') or '')[:12]}), код той задачи у тебя в папке. Ветку "
+                        "искать и получать не нужно, предка обеспечивает ядро.")
     if remarks:
         parts += ["Это доработка. Архитекторы вернули работу с замечаниями — исправь их.",
                   block("замечания", remarks)]
@@ -112,11 +121,15 @@ def exec_prompt(task_id: str, gen: int, card: dict, plan: dict, remarks: list[st
 
 
 def verdict_prompt(card: dict, plan: dict, diff: str, report: dict | None, ci: str, round_no: int) -> str:
+    cont = ([f"Продолжает {card['continues']}: рабочая копия исполнителя и PR построены ядром поверх её ветки "
+             f"(коммит {(card.get('task_base') or '')[:12]}); снимок — от этой ветки; дифф — только изменения этой "
+             "задачи. Не требуй от исполнителя доказывать предка или получать ветку."]
+            if card.get("continues") else [])
     return "\n\n".join([
         "Ты — архитектор системы STRONG. Независимо проверь результат исполнителя: соответствует ли он плану "
         "и критериям, проходят ли тесты, нет ли лишних изменений, рисков, личных данных и текстов владельца "
         "в публичном репозитории.",
-        DATA_RULE, REPORT_RULE, VERDICT_RULE,
+        DATA_RULE, REPORT_RULE, VERDICT_RULE, *cont,
         f"Круг проверки {round_no}. Ответ — только JSON: verdict («ПРИНЯТЬ» или «ДОРАБОТАТЬ»), remarks "
         "(конкретные замечания для доработки), summary (одно-два предложения для владельца).",
         block("задача", card.get("text", "")),

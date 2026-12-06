@@ -96,6 +96,21 @@ def _owner_texts(task_id: str) -> list[str]:
     return [card.get("text", "")] + list(card.get("owner_texts", []))
 
 
+def _snapshot_base(task_id: str, card: dict, spec: dict) -> str:
+    """От какого коммита снимок репозитория для архитекторов. Задача продолжает прошлую — от базы, от которой
+    ядро строит работу исполнителя (вершина ветки прошлой задачи), иначе — origin/main."""
+    if spec["purpose"] == "verdict" and card.get("continues") and card.get("task_base"):
+        return card["task_base"]
+    if spec["purpose"] == "review":
+        ct = (spec.get("plan") or {}).get("continues_task") or ""
+        if ct and ct != task_id:
+            try:
+                return gitops.rev(f"origin/{gitops.branch_name(ct)}")
+            except gitops.GitError:
+                pass                                    # ветки нет — снимок main, план отклонит ядро
+    return gitops.rev("origin/main")
+
+
 def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
     """Задание роли и файлы к нему. Строится внутри шага запуска (в базе DBOS не хранится)."""
     st = ctx.store
@@ -105,8 +120,8 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
     job = {"job_id": job_id, "task_id": task_id, "created": int(time.time())}
     if role in ("gpt", "claude"):
         gitops.fetch()
-        main_sha = gitops.rev("origin/main")
-        snap = _snapshot(main_sha)
+        snap_sha = _snapshot_base(task_id, card, spec)
+        snap = _snapshot(snap_sha)
         recent = [t for t in st.recent_tasks() if t["id"] != task_id]
         if purpose == "plan":
             text = prompts.plan_prompt(card, recent, snap, spec.get("previous"), spec.get("edits") or [])
@@ -122,7 +137,7 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
-        files["snapshot.tar"] = gitops.archive(main_sha)
+        files["snapshot.tar"] = gitops.archive(snap_sha)
     elif role == "exec":
         gen = spec["gen"]
         base = card.get("pushed_sha") or card["task_base"]
