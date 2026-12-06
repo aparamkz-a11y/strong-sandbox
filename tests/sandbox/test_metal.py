@@ -5,7 +5,38 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
-from sandbox.metal import pipe_weight, sheet_weight
+from sandbox.metal import (pipe_weight, rod_weight, sheet_weight,
+                           square_tube_weight)
+
+
+def test_rod_reference():
+    assert rod_weight(20, 1000) == pytest.approx(2.47, abs=0.005)
+
+
+def test_square_tube_reference():
+    assert square_tube_weight(40, 2, 1000) == pytest.approx(2.39, abs=0.005)
+
+
+def test_new_density_doubles():
+    assert rod_weight(20, 1000, density=15700) == pytest.approx(
+        2 * rod_weight(20, 1000))
+    assert square_tube_weight(40, 2, 1000, density=15700) == pytest.approx(
+        2 * square_tube_weight(40, 2, 1000))
+
+
+@pytest.mark.parametrize("args", [(0, 10), (-1, 10), (10, 0), (10, -1)])
+def test_rod_invalid(args):
+    with pytest.raises(ValueError):
+        rod_weight(*args)
+
+
+@pytest.mark.parametrize("args", [
+    (0, 2, 10), (-40, 2, 10), (40, 0, 10), (40, -2, 10), (40, 2, 0),
+    (40, 2, -1), (40, 20, 1000), (40, 25, 1000),
+])
+def test_square_tube_invalid(args):
+    with pytest.raises(ValueError):
+        square_tube_weight(*args)
 
 
 def test_sheet_reference():
