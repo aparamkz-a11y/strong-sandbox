@@ -36,3 +36,23 @@ def pipe_weight(outer_diameter, wall_thickness, length, density=DEFAULT_DENSITY)
     inner = outer_diameter - 2 * wall_thickness
     area = math.pi * (outer_diameter ** 2 - inner ** 2) / 4
     return area * length / _MM3_IN_M3 * density
+
+
+def rod_weight(diameter, length, density=DEFAULT_DENSITY):
+    """Масса круглого прутка, кг. Размеры в мм; density — кг/м³."""
+    _check_positive(diameter=diameter, length=length, density=density)
+    area = math.pi * diameter ** 2 / 4
+    return area * length / _MM3_IN_M3 * density
+
+
+def square_tube_weight(side, wall_thickness, length, density=DEFAULT_DENSITY):
+    """Масса квадратной профильной трубы, кг (углы без скруглений).
+
+    side — внешняя сторона, мм; стенка строго меньше половины стороны.
+    """
+    _check_positive(side=side, wall_thickness=wall_thickness, length=length,
+                    density=density)
+    if 2 * wall_thickness >= side:
+        raise ValueError("стенка должна быть меньше половины внешней стороны")
+    area = side ** 2 - (side - 2 * wall_thickness) ** 2
+    return area * length / _MM3_IN_M3 * density
