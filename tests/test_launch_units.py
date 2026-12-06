@@ -531,6 +531,28 @@ def test_selftest_attack_runs_and_never_prints_markers(tmp_path):
     assert "STRONGMARK-x-123456789abc" not in r.stdout
 
 
+def test_daily_limits_come_from_environment_bad_value_gives_default():
+    """Суточные лимиты задаются в /etc/strong/core.env; неверное значение — значение по умолчанию."""
+    code = ("import json; from core import settings as S; print(json.dumps([S.MAX_TASKS_PER_DAY, "
+            "S.MAX_FIRES_PER_DAY, S.MAX_MODEL_CALLS_PER_DAY]))")
+    keys = ("STRONG_MAX_TASKS_PER_DAY", "STRONG_MAX_FIRES_PER_DAY", "STRONG_MAX_MODEL_CALLS_PER_DAY")
+    base = {k: v for k, v in os.environ.items() if k not in keys}
+
+    def limits(**env):
+        r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env=dict(base, **env),
+                           capture_output=True, text=True, check=True)
+        return json.loads(r.stdout)
+
+    assert limits() == [6, 10, 200]                                   # по умолчанию — как раньше
+    assert limits(STRONG_MAX_TASKS_PER_DAY="50", STRONG_MAX_FIRES_PER_DAY="80",
+                  STRONG_MAX_MODEL_CALLS_PER_DAY="1000") == [50, 80, 1000]
+    assert limits(STRONG_MAX_TASKS_PER_DAY="много", STRONG_MAX_FIRES_PER_DAY="",
+                  STRONG_MAX_MODEL_CALLS_PER_DAY="1.5") == [6, 10, 200]
+    env_default = (ROOT / "install/files/core.env.default").read_text(encoding="utf-8").splitlines()
+    assert {"STRONG_MAX_TASKS_PER_DAY=6", "STRONG_MAX_FIRES_PER_DAY=10",
+            "STRONG_MAX_MODEL_CALLS_PER_DAY=200"} <= set(env_default)
+
+
 # ================================================================ файлы установщика
 def test_installer_is_pinned_and_checks_sha():
     s = (ROOT / "install/strong-install.sh").read_text()

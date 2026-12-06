@@ -57,10 +57,19 @@ EXECUTOR_TOKEN = os.environ.get("STRONG_EXECUTOR_TOKEN", "")
 HERMES_URL = os.environ.get("STRONG_HERMES_URL", "http://127.0.0.1:8642")
 CORE_HTTP_PORT = int(os.environ.get("STRONG_CORE_PORT", "8650"))
 
-# Лимиты этапа А (меняются только владельцем). Сутки — по Астане.
-MAX_TASKS_PER_DAY = 6
-MAX_FIRES_PER_DAY = 10          # запуски исполнителя с учётом повторов
-MAX_MODEL_CALLS_PER_DAY = 200   # обращения ядра к модели (Hermes)
+
+def _int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+# Суточные лимиты. Сутки — по Астане. Значения задаются в /etc/strong/core.env по решению владельца;
+# неверное значение — значение по умолчанию.
+MAX_TASKS_PER_DAY = _int("STRONG_MAX_TASKS_PER_DAY", 6)
+MAX_FIRES_PER_DAY = _int("STRONG_MAX_FIRES_PER_DAY", 10)                # запуски исполнителя с учётом повторов
+MAX_MODEL_CALLS_PER_DAY = _int("STRONG_MAX_MODEL_CALLS_PER_DAY", 200)   # обращения ядра к модели (Hermes)
 PAIR_TTL_SEC = 15 * 60          # срок действия кода сопряжения
 PAIR_MAX_FAILURES = 5           # после стольких неверных кодов сопряжение блокируется
 CLAIM_WAIT_SEC = int(os.environ.get("STRONG_CLAIM_WAIT_SEC", 15 * 60))
@@ -70,20 +79,13 @@ TG_LONGPOLL_SEC = int(os.environ.get("STRONG_TG_LONGPOLL_SEC", 25))
 HISTORY_TURNS = 20
 
 
-def _int(name: str, default: int) -> int:
-    try:
-        return int(os.environ.get(name, default))
-    except ValueError:
-        return default
-
-
 # ---------------------------------------------------------------- ЗАПУСК-1 (режим launch)
 # Модели ролей. Пустая модель архитектора GPT — модель Codex по умолчанию для подписки.
 MODEL_EXEC = os.environ.get("STRONG_MODEL_EXEC", "sonnet")
 MODEL_ARCH_CLAUDE = os.environ.get("STRONG_MODEL_ARCH_CLAUDE", "opus")
 MODEL_ARCH_GPT = os.environ.get("STRONG_MODEL_ARCH_GPT", "")
 
-# Потолки (решение исполнителя ЗАПУСК-1, записано в отчёте). Лимит 6 задач в сутки не меняется.
+# Потолки (решение исполнителя ЗАПУСК-1, записано в отчёте). Значения задаются в /etc/strong/core.env по решению владельца.
 MAX_ARCH_CALLS_PER_DAY = _int("STRONG_MAX_ARCH_CALLS_PER_DAY", 60)   # обращения к архитекторам
 MAX_ARCH_CALLS_PER_TASK = _int("STRONG_MAX_ARCH_CALLS_PER_TASK", 16)
 COUNCIL_ROUNDS = 2              # раунды совета (решение владельца)
