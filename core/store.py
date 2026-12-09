@@ -58,6 +58,25 @@ def today() -> str:
     return datetime.now(ASTANA).strftime("%Y-%m-%d")
 
 
+class _Result:
+    """Готовый результат запроса: строки, rowcount, lastrowid и description читаются сразу, под замком."""
+
+    def __init__(self, cur: sqlite3.Cursor):
+        self.description = cur.description
+        self._rows = cur.fetchall()
+        self.rowcount = cur.rowcount
+        self.lastrowid = cur.lastrowid
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list:
+        return list(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
 class Store:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -84,9 +103,11 @@ class Store:
                     c.execute(f"ALTER TABLE updates ADD COLUMN {col} {kind}")
             c.execute("CREATE INDEX IF NOT EXISTS task_log_task ON task_log(task_id)")
 
-    def _x(self, sql: str, args: tuple = ()):
+    def _x(self, sql: str, args: tuple = ()) -> "_Result":
+        # Строки результата читаются под тем же замком, что и запрос: соединение общее для потоков,
+        # и чтение после отпускания замка пересекалось с чужими запросами (None или '' вместо значения).
         with _lock:
-            return self.conn.execute(sql, args)
+            return _Result(self.conn.execute(sql, args))
 
     @contextmanager
     def tx(self):
