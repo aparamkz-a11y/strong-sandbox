@@ -575,8 +575,11 @@ def test_stop_and_go_in_one_batch_keep_their_order(env):
         time.sleep(0.5)
         assert stop_state() == [("0",)], f"круг {n}"
         wait_flag(env)
+    end = time.time() + 30                      # медленная машина CI: последний ответ может опоздать
+    while time.time() < end and len(W.sent) < 17:
+        time.sleep(0.1)
     replies = W.sent[1:]
-    assert len(replies) == 16
+    assert len(replies) == 16, replies[-3:]
     # ни один ответ не утверждает ложного: «Продолжаю» не пришло при действующем «СТОП» и наоборот
     for m in replies:
         assert m.startswith(("Продолжаю.", "СТОП.", "СТОП выполнен", "«Продолжить» выполнено")), m

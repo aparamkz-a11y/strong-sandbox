@@ -16,7 +16,9 @@ from pathlib import Path
 
 ASTANA = timezone(timedelta(hours=5))
 FINAL = ("сдана на проверку", "остановлена", "отказ запуска", "нет результата", "нет заявки",
-         "нужна проверка", "лимит")
+         "нужна проверка", "лимит",
+         # ЗАПУСК-1
+         "сдана", "не сдано", "расхождение", "отменена", "ошибка", "истекло")
 _lock = threading.Lock()
 
 SCHEMA = """
@@ -41,6 +43,14 @@ CREATE TABLE IF NOT EXISTS journal (
 CREATE TABLE IF NOT EXISTS mode_log (
     update_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, stopped TEXT NOT NULL, applied INTEGER NOT NULL,
     ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS cards (task_id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS task_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, ts INTEGER NOT NULL, phase TEXT NOT NULL,
+    data TEXT);
+CREATE TABLE IF NOT EXISTS approvals (
+    task_id TEXT NOT NULL, gen INTEGER NOT NULL, plan_hash TEXT NOT NULL, decision TEXT NOT NULL,
+    update_id INTEGER, ts INTEGER NOT NULL, PRIMARY KEY (task_id, gen));
+CREATE TABLE IF NOT EXISTS leases (slot TEXT PRIMARY KEY, job_id TEXT NOT NULL, ts INTEGER NOT NULL);
 """
 
 
@@ -67,6 +77,12 @@ class Store:
                     c.execute(f"ALTER TABLE tasks ADD COLUMN {col} {kind}")
             c.execute("CREATE UNIQUE INDEX IF NOT EXISTS tasks_idem_key ON tasks(idem_key)")
             c.execute("CREATE INDEX IF NOT EXISTS tasks_turn_id ON tasks(turn_id)")
+            # ЗАПУСК-1: голосовые сообщения (номер файла Telegram, длительность, расшифровка).
+            have_u = {r[1] for r in c.execute("PRAGMA table_info(updates)")}
+            for col, kind in (("voice_file", "TEXT"), ("voice_sec", "INTEGER"), ("voice_text", "TEXT")):
+                if col not in have_u:
+                    c.execute(f"ALTER TABLE updates ADD COLUMN {col} {kind}")
+            c.execute("CREATE INDEX IF NOT EXISTS task_log_task ON task_log(task_id)")
 
     def _x(self, sql: str, args: tuple = ()):
         with _lock:
@@ -370,3 +386,183 @@ class Store:
                       "WHERE task_id=? AND gen=?", (kind, detail, session_url, status, task_id, gen))
             if session_url:
                 c.execute("UPDATE tasks SET session_url=? WHERE id=?", (session_url, task_id))
+
+    # ================================================================ ЗАПУСК-1
+    # --- голосовые сообщения ---
+    def save_voice(self, update_id: int, file_id: str, seconds: int) -> None:
+        self._x("UPDATE updates SET voice_file=?, voice_sec=? WHERE update_id=?", (file_id, int(seconds), update_id))
+
+    def get_voice(self, update_id: int) -> dict | None:
+        row = self._x("SELECT voice_file, voice_sec, voice_text FROM updates WHERE update_id=?",
+                      (update_id,)).fetchone()
+        if not row or not row[0]:
+            return None
+        return {"file": row[0], "sec": row[1] or 0, "text": row[2]}
+
+    def set_voice_text(self, update_id: int, text: str) -> None:
+        self._x("UPDATE updates SET voice_text=? WHERE update_id=?", (text, update_id))
+
+    # --- закрытая карточка задачи и журнал переходов (в GitHub не уходят) ---
+    def card(self, task_id: str) -> dict:
+        row = self._x("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def card_update(self, task_id: str, **fields) -> dict:
+        """Слить поля в карточку одной транзакцией. Возвращает карточку после изменения."""
+        with self.tx() as c:
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            data.update(fields)
+            c.execute("INSERT INTO cards(task_id,data,updated_at) VALUES(?,?,?) ON CONFLICT(task_id) "
+                      "DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                      (task_id, json.dumps(data, ensure_ascii=False), int(time.time())))
+            return data
+
+    def card_append(self, task_id: str, key: str, item) -> dict:
+        with self.tx() as c:
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            data.setdefault(key, []).append(item)
+            c.execute("INSERT INTO cards(task_id,data,updated_at) VALUES(?,?,?) ON CONFLICT(task_id) "
+                      "DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                      (task_id, json.dumps(data, ensure_ascii=False), int(time.time())))
+            return data
+
+    def log(self, task_id: str, phase: str, **data) -> None:
+        self._x("INSERT INTO task_log(task_id,ts,phase,data) VALUES(?,?,?,?)",
+                (task_id, int(time.time()), phase, json.dumps(data, ensure_ascii=False)))
+
+    def task_log(self, task_id: str) -> list[dict]:
+        rows = self._x("SELECT ts, phase, data FROM task_log WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
+        return [{"ts": ts, "phase": ph, **json.loads(d or "{}")} for ts, ph, d in rows]
+
+    # --- разрешение владельца: привязано к версии плана (хешу) и к номеру запуска ---
+    def await_approval(self, task_id: str, gen: int, plan_hash: str, kind: str) -> bool:
+        """Задача ждёт разрешения на запуск gen. False — задача уже остановлена или завершена."""
+        with self.tx() as c:
+            trow = c.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not trow or trow[0] in FINAL or self._stopped(c):
+                return False
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            data["awaiting"] = {"gen": gen, "plan_hash": plan_hash, "kind": kind, "since": int(time.time())}
+            c.execute("INSERT INTO cards(task_id,data,updated_at) VALUES(?,?,?) ON CONFLICT(task_id) "
+                      "DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at",
+                      (task_id, json.dumps(data, ensure_ascii=False), int(time.time())))
+            c.execute("UPDATE tasks SET status='ждёт разрешения', updated_at=? WHERE id=?", (int(time.time()), task_id))
+            return True
+
+    def decide(self, task_id: str, decision: str, hash_prefix: str | None, update_id: int) -> str:
+        """Решение владельца «Запустить»/«Отмена». Всё — одной транзакцией.
+        Возвращает: ok | no_task | not_waiting | stale | stopped | already.
+        stale — кнопка от старой версии плана (хеш не совпадает с текущим ожиданием)."""
+        if decision not in ("yes", "no"):
+            raise ValueError("decision: yes или no")
+        with self.tx() as c:
+            trow = c.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not trow:
+                return "no_task"
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            awaiting = (json.loads(row[0]) if row else {}).get("awaiting")
+            if trow[0] != "ждёт разрешения" or not awaiting:
+                return "not_waiting"
+            if hash_prefix is not None and (len(hash_prefix) < 8
+                                            or not awaiting["plan_hash"].startswith(hash_prefix)):
+                return "stale"
+            if decision == "yes" and self._stopped(c):
+                return "stopped"
+            if c.execute("SELECT 1 FROM approvals WHERE task_id=? AND gen=?", (task_id, awaiting["gen"])).fetchone():
+                return "already"
+            c.execute("INSERT INTO approvals(task_id,gen,plan_hash,decision,update_id,ts) VALUES(?,?,?,?,?,?)",
+                      (task_id, awaiting["gen"], awaiting["plan_hash"], decision, update_id, int(time.time())))
+            return "ok"
+
+    def approval(self, task_id: str, gen: int) -> dict | None:
+        row = self._x("SELECT plan_hash, decision, update_id, ts FROM approvals WHERE task_id=? AND gen=?",
+                      (task_id, gen)).fetchone()
+        return {"plan_hash": row[0], "decision": row[1], "update_id": row[2], "ts": row[3]} if row else None
+
+    def waiting_tasks(self) -> list[str]:
+        rows = self._x("SELECT id FROM tasks WHERE status='ждёт разрешения' ORDER BY rowid").fetchall()
+        return [r[0] for r in rows]
+
+    # --- запуск исполнителя: разрешение флага выдаётся только на время работы юнита ---
+    def exec_begin(self, task_id: str, gen: int, fire_limit: int) -> str:
+        """Последняя проверка перед запуском исполнителя (L1): задача жива, «СТОП» нет, разрешение
+        владельца на этот запуск есть и совпадает с текущей версией плана; занимает суточный лимит
+        запусков. Возвращает ok | stopped | no_approval | limit | replay."""
+        with self.tx() as c:
+            trow = c.execute("SELECT status, gen FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not trow or trow[0] in FINAL or self._stopped(c):
+                return "stopped"
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            ap = c.execute("SELECT plan_hash, decision FROM approvals WHERE task_id=? AND gen=?",
+                           (task_id, gen)).fetchone()
+            if not ap or ap[1] != "yes" or ap[0] != data.get("plan_hash"):
+                return "no_approval"
+            if c.execute("SELECT 1 FROM fire_log WHERE task_id=? AND gen=?", (task_id, gen)).fetchone():
+                c.execute("UPDATE tasks SET gen=?, status='исполнение', updated_at=? WHERE id=?",
+                          (gen, int(time.time()), task_id))
+                self._bump_rev(c)
+                return "replay"      # запуск уже был записан (ядро перезапустилось) — лимит не тратим
+            if not self._take(c, "fires", fire_limit):
+                return "limit"
+            c.execute("INSERT INTO fire_log(task_id,gen,state,kind,detail,ts) VALUES(?,?,'done','ok','локальный исполнитель',?)",
+                      (task_id, gen, int(time.time())))
+            c.execute("UPDATE tasks SET gen=?, status='исполнение', updated_at=? WHERE id=?",
+                      (gen, int(time.time()), task_id))
+            self._bump_rev(c)
+            return "ok"
+
+
+    def exec_end(self, task_id: str) -> None:
+        """Снять разрешение флага: исполнитель закончил (gen=0 — пары во флаге больше нет)."""
+        with self.tx() as c:
+            c.execute("UPDATE tasks SET gen=0, updated_at=? WHERE id=?", (int(time.time()), task_id))
+            self._bump_rev(c)
+
+    # --- слоты ролей: один юнит — одна работа ---
+    def lease(self, slots: list[str], job_id: str) -> str | None:
+        """Занять свободный слот под работу job_id. Если работа уже держит слот — вернуть его
+        (ядро перезапустилось посреди работы)."""
+        with self.tx() as c:
+            row = c.execute("SELECT slot FROM leases WHERE job_id=?", (job_id,)).fetchone()
+            if row:
+                return row[0]
+            busy = {r[0] for r in c.execute("SELECT slot FROM leases")}
+            for s in slots:
+                if s not in busy:
+                    c.execute("INSERT INTO leases(slot,job_id,ts) VALUES(?,?,?)", (s, job_id, int(time.time())))
+                    return s
+            return None
+
+    def release(self, job_id: str) -> None:
+        self._x("DELETE FROM leases WHERE job_id=?", (job_id,))
+
+    def leases(self) -> dict[str, str]:
+        return {s: j for s, j in self._x("SELECT slot, job_id FROM leases").fetchall()}
+
+    def recent_tasks(self, n: int = 8) -> list[dict]:
+        """Последние задачи для карточки совета: номер, статус, ветка, кратко."""
+        out = []
+        for t in self.tasks(n):
+            card = self.card(t["id"])
+            out.append({"id": t["id"], "status": t["status"], "branch": card.get("branch"),
+                        "summary": card.get("result_summary") or "", "accepted": bool(card.get("accepted"))})
+        return out
+
+    def release_dead_leases(self) -> list[str]:
+        """Освободить слоты, чьи работы уже не идут: при «СТОП» (все юниты погашены) — все;
+        иначе — работы завершённых задач и расшифровки голоса (их процесс начнёт заново)."""
+        marks = ",".join("?" * len(FINAL))
+        with self.tx() as c:
+            if self._stopped(c):
+                rows = c.execute("SELECT job_id FROM leases").fetchall()
+            else:
+                final = {r[0] for r in c.execute(f"SELECT id FROM tasks WHERE status IN ({marks})", FINAL)}
+                rows = [(j,) for (j,) in c.execute("SELECT job_id FROM leases")
+                        if j.startswith("voice-") or j[:6] in final]
+            for (j,) in rows:
+                c.execute("DELETE FROM leases WHERE job_id=?", (j,))
+            return [j for (j,) in rows]

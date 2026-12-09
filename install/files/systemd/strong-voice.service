@@ -1,0 +1,42 @@
+[Unit]
+Description=STRONG: расшифровка голоса (без сети)
+Requires=strong-nft.service
+After=strong-nft.service strong-proxy.service
+
+[Service]
+Type=exec
+User=strong-voice
+Group=strong-voice
+ExecStart=/usr/bin/python3 -I /opt/strong/src/bin/strong-role voice
+StandardOutput=journal
+StandardError=journal
+WorkingDirectory=/var/lib/strong/home/voice
+EnvironmentFile=/etc/strong/roles.env
+Environment=HOME=/var/lib/strong/home/voice STRONG_PROXY= LANG=C.UTF-8
+Environment=STRONG_FLAG_FILE=/run/strong-flag/flag.txt STRONG_PUBKEY_FILE=/etc/strong/flag_pubkey.pem
+Environment=STRONG_ACTION_LOG=/var/log/strong/actions-voice.log
+ReadWritePaths=/var/lib/strong/home/voice /var/lib/strong/out/voice /var/log/strong/actions-voice.log
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+PrivateDevices=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelModules=yes
+UMask=0027
+InaccessiblePaths=-/etc/strong/secrets -/var/lib/strong/core -/home -/root
+PrivateNetwork=yes
+Environment=STRONG_WHISPER_MODEL=/opt/strong/models/whisper
+MemoryHigh=1000M
+MemoryMax=1200M
+CPUQuota=200%
+TasksMax=256
+RuntimeMaxSec=600
+KillMode=control-group
+TimeoutStopSec=5
+SendSIGKILL=yes

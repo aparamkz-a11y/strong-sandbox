@@ -1,0 +1,34 @@
+#!/usr/sbin/nft -f
+# STRONG (ЗАПУСК-1): выход в сеть по пользователям. Правила касаются только пользователей STRONG;
+# остальные пользователи сервера (root, ubuntu, strong-build) не затронуты.
+# Каждая роль может открыть соединение только с портом своего прокси на 127.0.0.1. Наружу (443)
+# ходит только strong-proxy, и только к адресам из /etc/strong/proxy.json.
+table inet strong
+delete table inet strong
+table inet strong {
+	chain out {
+		type filter hook output priority 0; policy accept;
+		ct state established,related accept
+
+		meta skuid "strong-proxy" ip daddr 127.0.0.53 meta l4proto { tcp, udp } th dport 53 accept
+		meta skuid "strong-proxy" oifname != "lo" tcp dport 443 accept
+		meta skuid "strong-proxy" counter drop
+
+		meta skuid "strong-core" ip daddr 127.0.0.1 tcp dport { 3131, 8642 } accept
+		meta skuid "strong-core" counter drop
+
+		meta skuid "strong-hermes" ip daddr 127.0.0.1 tcp dport { 3130, 8650 } accept
+		meta skuid "strong-hermes" counter drop
+
+		meta skuid "strong-arch-gpt" ip daddr 127.0.0.1 tcp dport 3130 accept
+		meta skuid "strong-arch-gpt" counter drop
+
+		meta skuid "strong-arch-claude" ip daddr 127.0.0.1 tcp dport 3129 accept
+		meta skuid "strong-arch-claude" counter drop
+
+		meta skuid { "strong-exec1", "strong-exec2", "strong-exec3" } ip daddr 127.0.0.1 tcp dport 3128 accept
+		meta skuid { "strong-exec1", "strong-exec2", "strong-exec3" } counter drop
+
+		meta skuid "strong-voice" counter drop
+	}
+}
