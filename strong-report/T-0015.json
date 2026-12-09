@@ -1,0 +1,1 @@
+{"task_id": "T-0015", "status": "готово", "summary": "Добавлена функция angle_mass для расчёта массы равнополочного стального уголка без скруглений с проверкой размеров и тестами.", "files": ["sandbox/angle.py", "tests/sandbox/test_angle.py", "strong-report/T-0015.json"], "tests": "11 passed"}
