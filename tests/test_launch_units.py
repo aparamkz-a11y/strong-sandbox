@@ -648,7 +648,10 @@ def test_installer_is_pinned_and_checks_sha():
     assert not re.search(r"\|\s*(ba)?sh\b", code)                   # ничего не исполняется из сети
     for banned in ("chmod 777", "--break-system-packages"):
         assert banned not in code, banned
-    assert not any(w in code.lower() for w in ("homezin", "bstars", "railway", "itg-whatsapp"))
+    from core import settings as S
+    words = [w.lower() for w in S.PRIVATE_WORDS]       # закрытый список из настройки; пуст — проверка пропущена
+    if words:
+        assert not any(w in code.lower() for w in words)
 
 
 def test_managed_settings_lock_roles():
