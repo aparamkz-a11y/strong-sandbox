@@ -1,0 +1,1 @@
+{"task_id": "T-0014", "status": "готово", "summary": "В калькулятор массы добавлены расчёты круглого прутка и квадратной профильной трубы (без скруглений) с проверкой размеров и тестами на контрольные значения.", "files": ["sandbox/metal.py", "tests/sandbox/test_metal.py", "strong-report/T-0014.json"], "tests": "python3 -m pytest -q tests/sandbox: 33 passed"}
