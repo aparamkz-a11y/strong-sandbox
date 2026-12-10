@@ -839,3 +839,27 @@ def test_selftest_marker_pr_texts_retry_and_fail_closed(monkeypatch):
     m.marker_check("ZZMARK-test-1234")
     r = [x for x in m.rows if "названиях" in x[2]]
     assert r and r[0][0] is False and "не прочитано" in r[0][3], m.rows
+
+
+def test_work_prompts_do_not_require_strong_report():
+    """У «работы» нет strong-report/<задача>.json (отчёт — report.json, ядро передаёт его отдельно): правило
+    strong-report не даётся там, где вид — work, а «работе» прямо сказано не требовать этот файл (T-0018: GPT
+    вписал strong-report в план и дважды вернул работу)."""
+    from core import prompts
+    card = {"text": "задача: посчитай цены с НДС в прайсе"}
+    files = [{"name": "прайс.xlsx", "size": 1000}]
+    work = {"kind": "work", "goal": "цены с НДС", "steps": [], "files": ["прайс-ндс.xlsx"], "keep_out": []}
+    code = {"kind": "code", "goal": "сводка", "steps": [], "files": [], "keep_out": []}
+    no_req = "не требуй его при проверке"
+    # план: с файлами владельца вид — только work; в раунде правок вид из прошлого плана
+    for text in (prompts.plan_prompt(card, [], "", None, [], files),
+                 prompts.plan_prompt(card, [], "", work, ["правка"]),
+                 prompts.review_prompt(card, work, [], "", None, files),
+                 prompts.work_verdict_prompt(card, work, {"summary": "готово"}, [], 1)):
+        assert prompts.REPORT_RULE not in text
+        assert prompts.WORK_REPORT_RULE in text and "report.json" in text and no_req in text
+    # код — как раньше: правило strong-report на месте; в KIND_RULE сказано, что у work его нет
+    for text in (prompts.plan_prompt(card, [], "", None, []), prompts.review_prompt(card, code, [], ""),
+                 prompts.verdict_prompt(card, code, "diff", None, "ok", 1)):
+        assert prompts.REPORT_RULE in text and "Только для вида code" in text
+    assert prompts.WORK_REPORT_RULE in prompts.KIND_RULE
