@@ -102,7 +102,7 @@ LIMIT_MAX_WAIT_SEC = _int("STRONG_LIMIT_MAX_WAIT_SEC", 26 * 3600)
 # Пути, которые исполнитель может менять по умолчанию; и пути, которые не разрешаются никогда.
 DEFAULT_ALLOWED = ("sandbox/", "tests/sandbox/", "strong-report/")
 FORBIDDEN = (".claude/", ".github/", ".strong/", "core/", "bin/", "hermes/", "routines/", "install/",
-             "voice/", ".devcontainer/")
+             "voice/", "office/", ".devcontainer/")
 
 # Как ядро запускает роли: «systemd» на сервере; в тестах — адрес поддельного запускателя.
 RUNNER = os.environ.get("STRONG_RUNNER", "systemd")
@@ -110,6 +110,18 @@ JOBS_DIR = Path(os.environ.get("STRONG_JOBS_DIR", "/var/lib/strong/jobs"))
 OUT_DIR = Path(os.environ.get("STRONG_OUT_DIR", "/var/lib/strong/out"))
 LOCAL_FLAG = Path(os.environ["STRONG_LOCAL_FLAG"]) if os.environ.get("STRONG_LOCAL_FLAG") else None
 CORE_REPO_DIR = STATE / "repo"
+# Вид задачи «работа» (ЗАПУСК УПРАВЛЯЮЩЕГО, часть 1): файлы владельца из Telegram и файлы результата.
+# Хранятся только в закрытой папке ядра; пути в GitHub у «работы» нет.
+FILES_DIR = STATE / "files"                 # вложения: files/<номер сообщения>/<имя>
+WORK_DIR = STATE / "work"                   # результаты: work/<задача>/v<запуск>/<имя>
+MAX_ATTACH_BYTES = 20 * 1024 * 1024         # потолок Telegram для загрузки ботом
+WORK_RESULT_EXT = (".xlsx", ".docx", ".pdf", ".md")
+WORK_MAX_FILE = 20 * 1024 * 1024
+WORK_MAX_TOTAL = 50 * 1024 * 1024
+WORK_MAX_RESULTS = 10
+ATTACH_PENDING_SEC = 24 * 3600              # файл без задачи прикрепляется к задаче, поставленной в течение суток
+RENDER_TIMEOUT_SEC = _int("STRONG_RENDER_TIMEOUT_SEC", 5 * 60)
+OFFICE_PYTHON = os.environ.get("STRONG_OFFICE_PYTHON", "/opt/strong/office-venv/bin/python")
 # Слова, которых не должно быть в GitHub (имя владельца и т. п.). Только в настройке сервера, не в коде.
 PRIVATE_WORDS = [w.strip() for w in os.environ.get("STRONG_PRIVATE_WORDS", "").split(",") if w.strip()]
 

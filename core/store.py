@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS approvals (
     task_id TEXT NOT NULL, gen INTEGER NOT NULL, plan_hash TEXT NOT NULL, decision TEXT NOT NULL,
     update_id INTEGER, ts INTEGER NOT NULL, PRIMARY KEY (task_id, gen));
 CREATE TABLE IF NOT EXISTS leases (slot TEXT PRIMARY KEY, job_id TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL, file_id TEXT NOT NULL, name TEXT NOT NULL,
+    size INTEGER, path TEXT, sha256 TEXT, error TEXT, task_id TEXT, ts INTEGER NOT NULL,
+    UNIQUE (update_id, file_id));
 """
 
 
@@ -457,6 +461,40 @@ class Store:
         rows = self._x("SELECT ts, phase, data FROM task_log WHERE task_id=? ORDER BY id", (task_id,)).fetchall()
         return [{"ts": ts, "phase": ph, **json.loads(d or "{}")} for ts, ph, d in rows]
 
+    # --- вложения из Telegram (вид задачи «работа») ---
+    def save_file(self, update_id: int, file_id: str, name: str, size: int) -> None:
+        self._x("INSERT OR IGNORE INTO files(update_id,file_id,name,size,ts) VALUES(?,?,?,?,?)",
+                (update_id, file_id, name, size, int(time.time())))
+
+    def update_files(self, update_id: int) -> list[dict]:
+        return self._files("WHERE update_id=? ORDER BY id", (update_id,))
+
+    def file_saved(self, file_row_id: int, path: str, sha256: str, size: int) -> None:
+        self._x("UPDATE files SET path=?, sha256=?, size=?, error=NULL WHERE id=?", (path, sha256, size, file_row_id))
+
+    def file_failed(self, file_row_id: int, error: str) -> None:
+        self._x("UPDATE files SET error=? WHERE id=?", (error[:200], file_row_id))
+
+    def pending_files(self, max_age: int) -> list[dict]:
+        """Загруженные файлы владельца, ещё не прикреплённые ни к одной задаче."""
+        return self._files("WHERE task_id IS NULL AND path IS NOT NULL AND ts>=? ORDER BY id",
+                           (int(time.time()) - max_age,))
+
+    def attach_pending(self, task_id: str, max_age: int) -> list[dict]:
+        """Прикрепить к задаче все ждущие файлы (одной транзакцией: второй задаче те же файлы не достанутся)."""
+        with self.tx() as c:
+            c.execute("UPDATE files SET task_id=? WHERE task_id IS NULL AND path IS NOT NULL AND ts>=?",
+                      (task_id, int(time.time()) - max_age))
+        return self.task_files(task_id)
+
+    def task_files(self, task_id: str) -> list[dict]:
+        return self._files("WHERE task_id=? ORDER BY id", (task_id,))
+
+    def _files(self, where: str, args: tuple) -> list[dict]:
+        cur = self._x(f"SELECT id, update_id, name, size, path, sha256, error, task_id FROM files {where}", args)
+        return [dict(zip(("id", "update_id", "name", "size", "path", "sha256", "error", "task_id"), r))
+                for r in cur.fetchall()]
+
     # --- разрешение владельца: привязано к версии плана (хешу) и к номеру запуска ---
     def await_approval(self, task_id: str, gen: int, plan_hash: str, kind: str) -> bool:
         """Задача ждёт разрешения на запуск gen. False — задача уже остановлена или завершена."""
@@ -569,8 +607,11 @@ class Store:
         out = []
         for t in self.tasks(n):
             card = self.card(t["id"])
-            out.append({"id": t["id"], "status": t["status"], "branch": card.get("branch"),
-                        "summary": card.get("result_summary") or "", "accepted": bool(card.get("accepted"))})
+            item = {"id": t["id"], "status": t["status"], "branch": card.get("branch"),
+                    "summary": card.get("result_summary") or "", "accepted": bool(card.get("accepted"))}
+            if card.get("kind") == "work":     # «работа»: ветки нет, есть файлы результата
+                item.update(kind="work", branch=None, result_files=card.get("work_files") or [])
+            out.append(item)
         return out
 
     def release_dead_leases(self) -> list[str]:

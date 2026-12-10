@@ -4,12 +4,13 @@
 #   bash strong-install.sh <40 знаков SHA>
 #
 # Что делает (и печатает это перед началом):
-#   1. Ставит пакеты Ubuntu: python3-venv, bubblewrap, socat, sqlite3 (больше ничего).
+#   1. Ставит пакеты Ubuntu: python3-venv, bubblewrap, socat, sqlite3, fonts-dejavu-core (больше ничего).
 #   2. Скачивает репозиторий ровно этого коммита в /opt/strong/src (каталог root) и сверяет SHA.
 #      Если этот файл отличается от установщика в коммите — запускает установщик из коммита.
 #   3. Создаёт пользователей ролей без входа, sudo и docker; папки с явными правами.
 #   4. Ставит закреплённые программы: Claude Code и Codex (сверка sha256), Python-окружения
-#      ядра, Hermes и голоса (только пакеты с проверкой хешей), модель whisper (сверка sha256).
+#      ядра, Hermes, голоса и файлов Excel/Word/PDF (только пакеты с проверкой хешей), модель whisper
+#      (сверка sha256).
 #   5. Пишет системные файлы: юниты systemd, правило polkit, правила сети nftables, профиль
 #      AppArmor для bwrap, управляемые настройки Claude Code ролей, настройки прокси и ядра.
 #   6. Файл подкачки 2 ГБ, если подкачки нет (замер памяти — в отчёте ЗАПУСК-1).
@@ -69,9 +70,9 @@ if [ "${STRONG_INSTALL_REEXEC:-}" != 1 ]; then
   say "STRONG · ЗАПУСК-1 · установщик для коммита $SHA"
   cat <<EOF
 Что будет изменено на сервере:
-  • пакеты Ubuntu: python3-venv bubblewrap socat sqlite3
+  • пакеты Ubuntu: python3-venv bubblewrap socat sqlite3 fonts-dejavu-core
   • /opt/strong — код STRONG этого коммита, Claude Code $CLAUDE_VER, Codex $CODEX_VER,
-    окружения Python (ядро, Hermes, голос), модель расшифровки голоса (whisper small)
+    окружения Python (ядро, Hermes, голос, файлы Excel/Word/PDF), модель расшифровки голоса (whisper small)
   • пользователи без входа и без sudo: ${ALL_USERS[*]}
   • папки /var/lib/strong, /var/log/strong, /etc/strong (секреты — /etc/strong/secrets, root 600)
   • /etc/systemd/system/strong-*.service, /etc/polkit-1/rules.d/50-strong.rules,
@@ -89,7 +90,7 @@ fi
 # ---------------------------------------------------------------- 1. пакеты
 say "1/9 Пакеты Ubuntu"
 need=()
-for p in python3-venv python3-pytest bubblewrap socat sqlite3 git curl ca-certificates nftables; do
+for p in python3-venv python3-pytest bubblewrap socat sqlite3 git curl ca-certificates nftables fonts-dejavu-core; do
   dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || need+=("$p")
 done
 if [ ${#need[@]} -gt 0 ]; then
@@ -205,6 +206,7 @@ make_venv() {   # путь lock
 make_venv "$OPT/venv" "$SRC/core/requirements.lock";          ok "окружение ядра"
 make_venv "$OPT/hermes-venv" "$SRC/hermes/requirements.lock"; ok "окружение Hermes 0.19.0"
 make_venv "$OPT/voice-venv" "$SRC/voice/requirements.lock";   ok "окружение голоса (faster-whisper)"
+make_venv "$OPT/office-venv" "$SRC/office/requirements.lock"; ok "окружение файлов Excel, Word, PDF (вид задачи «работа»)"
 
 M="$OPT/models/whisper"
 mkdir -p "$M"; chmod 755 "$OPT/models" "$M"

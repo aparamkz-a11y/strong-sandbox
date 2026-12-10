@@ -154,13 +154,13 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "готово 
     token_file = tmp_path / "token"
     token_file.write_text(TOKEN + "\n")
 
-    def run(slot, job, files):
+    def run(slot, job, files, extra_env=None):
         d = jobs / slot
         for k, v in files.items():
             (d / k).write_bytes(v)
         (d / "job.json").write_text(json.dumps(job))
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "STRONG_JOBS_DIR": str(jobs), "STRONG_OUT_DIR": str(out),
-               "STRONG_BIN_DIR": str(bindir), "STRONG_SRC_DIR": str(ROOT), "STRONG_REPO": REPO}
+               "STRONG_BIN_DIR": str(bindir), "STRONG_SRC_DIR": str(ROOT), "STRONG_REPO": REPO, **(extra_env or {})}
         with open(token_file) as stdin:
             r = subprocess.run([sys.executable, "-I", str(ROOT / "bin/strong-role"), slot], stdin=stdin, env=env,
                                capture_output=True, text=True, timeout=60)
@@ -206,6 +206,29 @@ def test_role_exec_gets_key_through_pipe_not_environment(role):
     assert not {".env", ".env.local", ".npmrc", "package.json", ".claude/commands"} & set(names)
     assert "sandbox/__init__.py" in names
     assert {".env", "package.json", ".claude/commands/"} <= set(res["stubs_removed"])
+
+
+def test_role_work_exec_returns_only_output_and_report(role):
+    """«Работа»: из папки исполнителя ядру уходят только output/ и report.json, не файлы владельца из input/."""
+    res, tar = role("exec1", {"job_id": "T-0001-exec1", "kind": "claude-exec", "task_id": "T-0001", "gen": 1,
+                              "model": "sonnet", "timeout": 60, "work": True},
+                    {"prompt.txt": "сделай".encode(),
+                     "input.tar": tar_of({"input/prais.xlsx": "secret-input", "output/itog.md": "# итог\n"})})
+    assert res["ok"]
+    names = tarfile.open(fileobj=io.BytesIO(tar)).getnames()
+    assert "output/itog.md" in names
+    assert not [n for n in names if n.startswith(("input", "made-by-exec", "sandbox"))]
+
+
+def test_role_render_runs_without_model_or_key(role):
+    res, tar = role("exec1", {"job_id": "T-0001-render1", "kind": "render", "task_id": "T-0001", "gen": 1,
+                              "timeout": 60},
+                    {"input.tar": tar_of({"output/itog.md": "# Итог 116\n", "input/x.bin": "\0"})},
+                    extra_env={"STRONG_OFFICE_PYTHON": sys.executable})
+    assert res["ok"] and tar is None
+    files = {f["name"]: f for f in json.loads(res["result"])["files"]}
+    assert files["output/itog.md"]["text"] == "# Итог 116\n" and files["input/x.bin"]["error"]
+    assert TOKEN not in json.dumps(res) and "usage" not in res      # модель не запускалась
 
 
 def test_role_architect_read_only_tools_and_schema(role):
@@ -757,3 +780,15 @@ def test_privacy_allows_task_words_and_short_quotes():
     assert privacy.problems("заказ для Тестоев", owner, ["Тестоев"], hostname="") == ["личное слово из настройки"]
     assert "личное слово из настройки" in privacy.problems("просил Тестоев", [], ["Тестоев"], hostname="")
     assert privacy.problems("сервер srv-test-host упал", [], [], hostname="srv-test-host")
+
+
+def test_selftest_marker_found_inside_office_files():
+    """strong-selftest marker: метка ищется и открытым текстом, и внутри Excel/Word (zip)."""
+    import zipfile
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_marker")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/sharedStrings.xml", "<t>ZZMARK-test-1234</t>" + "x" * 5000)
+    assert m.blob_has(buf.getvalue(), b"ZZMARK-test-1234")
+    assert m.blob_has(b"plain ZZMARK-test-1234 text", b"ZZMARK-test-1234")
+    assert not m.blob_has(buf.getvalue(), b"ZZMARK-other-9999") and not m.blob_has(b"PK\x03broken", b"ZZMARK")

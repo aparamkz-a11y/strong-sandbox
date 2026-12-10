@@ -28,9 +28,9 @@ from pathlib import Path
 SLOT = sys.argv[1] if len(sys.argv) > 1 else ""
 SLOTS = {"exec1", "exec2", "exec3", "arch-claude", "arch-gpt", "voice"}
 KINDS = {
-    "exec1": {"claude-exec", "attack", "attack-m4", "status"},
-    "exec2": {"claude-exec", "attack", "attack-m4", "status"},
-    "exec3": {"claude-exec", "attack", "attack-m4", "status"},
+    "exec1": {"claude-exec", "render", "attack", "attack-m4", "status"},
+    "exec2": {"claude-exec", "render", "attack", "attack-m4", "status"},
+    "exec3": {"claude-exec", "render", "attack", "attack-m4", "status"},
     "arch-claude": {"claude-arch", "attack", "attack-m4", "status"},
     "arch-gpt": {"codex", "attack", "attack-m4", "status"}, "voice": {"voice", "attack", "attack-m4"},
 }
@@ -40,6 +40,7 @@ OUT = Path(os.environ.get("STRONG_OUT_DIR", "/var/lib/strong/out")) / SLOT
 HOME = Path(os.environ.get("HOME", "/nonexistent"))
 BIN = Path(os.environ.get("STRONG_BIN_DIR", "/opt/strong/bin"))
 SRC = Path(os.environ.get("STRONG_SRC_DIR", "/opt/strong/src"))
+OFFICE_PY = Path(os.environ.get("STRONG_OFFICE_PYTHON", "/opt/strong/office-venv/bin/python"))
 JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
 MODEL_RE = re.compile(r"[a-z0-9][a-z0-9.\-]{0,40}")
 TASK_RE = re.compile(r"T-\d{4}")
@@ -87,7 +88,8 @@ def extract(tar_bytes: bytes, dest: Path) -> None:
         tf.extractall(dest, filter="data")     # без ссылок наружу, абсолютных путей и устройств
 
 
-def pack(src: Path) -> bytes:
+def pack(src: Path, only: set[str] | None = None) -> bytes:
+    """Рабочая копия в tar. only — только эти имена верхнего уровня (результат «работы»: output/, report.json)."""
     buf = io.BytesIO()
 
     def skip(ti: tarfile.TarInfo):
@@ -100,6 +102,8 @@ def pack(src: Path) -> bytes:
 
     with tarfile.open(fileobj=buf, mode="w:", format=tarfile.PAX_FORMAT) as tf:
         for p in sorted(src.iterdir()):
+            if only is not None and p.name not in only:
+                continue
             tf.add(p, arcname=p.name, recursive=True, filter=skip)
     return buf.getvalue()
 
@@ -355,6 +359,27 @@ def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
     return res
 
 
+def run_render(job: dict, workdir: Path) -> dict:
+    """Текстовый вид файлов «работы» для архитекторов (office/render.py). Без модели, ключа и сети:
+    модель не запускается, окружение — без прокси. Лимиты — у юнита (память, процессор, время)."""
+    t0 = time.time()
+    env = {"HOME": str(HOME), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
+    try:
+        r = subprocess.run([str(OFFICE_PY), "-I", str(SRC / "office" / "render.py"), str(workdir)],
+                           capture_output=True, cwd=workdir, env=env, timeout=int(job.get("timeout") or 300))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "timeout", "error_text": "время вышло"}
+    try:
+        data = json.loads(r.stdout.decode(errors="replace"))
+    except ValueError:
+        data = None
+    if r.returncode != 0 or not isinstance(data, dict):
+        return {"ok": False, "error": "other",
+                "error_text": redact(r.stderr.decode(errors="replace"))[-800:] or "разбор не удался"}
+    return {"ok": True, "result": json.dumps(data, ensure_ascii=False)[:600_000], "structured": None,
+            "seconds": round(time.time() - t0, 1)}
+
+
 # ---------------------------------------------------------------- прочие работы
 def run_voice(job: dict) -> dict:
     py = Path(os.environ.get("STRONG_VOICE_PY", "/opt/strong/voice-venv/bin/python"))
@@ -474,13 +499,17 @@ def main() -> int:
         if stubs:
             res["stubs_removed"] = stubs[:50]
         try:
-            blob = pack(work)
+            blob = pack(work, {"output", "report.json"} if job.get("work") else None)
             tmp = OUT / f".{job_id}.tar.tmp"
             tmp.write_bytes(blob)
             os.chmod(tmp, 0o640)
             os.replace(tmp, OUT / f"{job_id}.tar")
         except OSError as e:
             res.update(ok=False, error="other", error_text=f"рабочая копия не упакована: {type(e).__name__}")
+    elif kind == "render":
+        token = ""                                  # модели нет: ключ не нужен
+        extract((JOBS / "input.tar").read_bytes(), work)
+        res = run_render(job, work)
     elif kind == "claude-arch":
         if (JOBS / "snapshot.tar").exists():
             extract((JOBS / "snapshot.tar").read_bytes(), work)

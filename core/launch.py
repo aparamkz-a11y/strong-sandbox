@@ -118,16 +118,27 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
     role, purpose = spec["role"], spec["purpose"]
     files: dict[str, bytes] = {}
     job = {"job_id": job_id, "task_id": task_id, "created": int(time.time())}
-    if role in ("gpt", "claude"):
+    if role in ("gpt", "claude") and purpose == "verdict" and card.get("kind") == "work":
+        # проверка «работы»: только текст задачи, план, отчёт и текстовый вид файлов; GitHub не участвует
+        text = prompts.work_verdict_prompt(card, card["plan"], spec.get("report"), spec.get("rendered") or [],
+                                           spec["n"])
+        job.update(kind="codex" if role == "gpt" else "claude-arch", schema=schemas.SCHEMAS["verdict"],
+                   model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
+                   timeout=S.ARCH_TIMEOUT_SEC)
+        files["prompt.txt"] = text.encode()
+    elif role in ("gpt", "claude"):
         gitops.fetch()
         snap_sha = _snapshot_base(task_id, card, spec)
         snap = _snapshot(snap_sha)
         recent = [t for t in st.recent_tasks() if t["id"] != task_id]
+        attached = st.task_files(task_id)
         if purpose == "plan":
-            text = prompts.plan_prompt(card, recent, snap, spec.get("previous"), spec.get("edits") or [])
+            text = prompts.plan_prompt(card, recent, snap, spec.get("previous"), spec.get("edits") or [],
+                                       attached)
             kind = "plan"
         elif purpose == "review":
-            text = prompts.review_prompt(card, spec["plan"], recent, snap, spec.get("prev_edits") or [])
+            text = prompts.review_prompt(card, spec["plan"], recent, snap, spec.get("prev_edits") or [],
+                                         attached)
             kind = "review"
         else:
             text = prompts.verdict_prompt(card, card["plan"], spec["diff"], spec.get("report"), spec["ci"],
@@ -138,6 +149,22 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
         files["snapshot.tar"] = gitops.archive(snap_sha)
+    elif role == "exec" and card.get("kind") == "work":
+        gen = spec["gen"]
+        own_prev = (card.get("work_versions") or [])[-1:]          # доработка: от своей прошлой версии
+        tree = work_input(task_id, card, own_prev[0]["dir"] if own_prev else None)
+        text = prompts.work_exec_prompt(task_id, gen, card, card["plan"], spec.get("remarks") or [],
+                                        sorted(n[len("input/"):] for n in tree if n.startswith("input/")),
+                                        sorted(n[len("previous/"):] for n in tree if n.startswith("previous/")))
+        job.update(kind="claude-exec", model=S.MODEL_EXEC, gen=gen, timeout=S.EXEC_TIMEOUT_SEC, work=True)
+        files["prompt.txt"] = text.encode()
+        files["input.tar"] = make_tar(tree)
+    elif role == "render":
+        card = st.card(task_id)
+        last = (card.get("work_versions") or [])[-1]
+        tree = work_input(task_id, card, last["dir"])
+        job.update(kind="render", timeout=S.RENDER_TIMEOUT_SEC, gen=spec["gen"])
+        files["input.tar"] = make_tar(tree)
     elif role == "exec":
         gen = spec["gen"]
         base = card.get("pushed_sha") or card["task_base"]
@@ -151,6 +178,168 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
     else:
         raise ValueError("неизвестная роль")
     return job, files
+
+
+# ================================================================ вид задачи «работа»: файлы
+def make_tar(tree: dict[str, bytes]) -> bytes:
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as tf:
+        for name, data in sorted(tree.items()):
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mode, ti.mtime = len(data), 0o644, int(time.time())
+            tf.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _read_dir(d: str | None) -> dict[str, bytes]:
+    from pathlib import Path
+    out: dict[str, bytes] = {}
+    if d and Path(d).is_dir():
+        for p in sorted(Path(d).iterdir()):
+            if p.is_file() and not p.is_symlink():
+                out[p.name] = p.read_bytes()
+    return out
+
+
+def work_input(task_id: str, card: dict, own_dir: str | None) -> dict[str, bytes]:
+    """Папка исполнителя «работы»: input/ — файлы владельца, previous/ — результат продолжаемой задачи,
+    output/ — своя прошлая версия (доработка или разбор). Только из закрытых папок ядра."""
+    from pathlib import Path
+    tree: dict[str, bytes] = {}
+    for f in ctx.store.task_files(task_id):
+        if f.get("path") and Path(f["path"]).is_file():
+            tree[f"input/{f['name']}"] = Path(f["path"]).read_bytes()
+    for name, data in _read_dir((card.get("work_prev") or {}).get("dir")).items():
+        tree[f"previous/{name}"] = data
+    for name, data in _read_dir(own_dir).items():
+        tree[f"output/{name}"] = data
+    return tree
+
+
+def work_result_names(files: list[str]) -> tuple[list[str], list[str]]:
+    """Имена файлов результата из плана «работы»: без папок, только разрешённые расширения."""
+    ok, bad = [], []
+    for f in files:
+        name = f.strip()
+        for prefix in ("./", "output/"):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+        if (not name or "/" in name or "\\" in name or name.startswith(".") or len(name) > 120
+                or not name.lower().endswith(S.WORK_RESULT_EXT)):
+            bad.append(f[:120])
+        elif name not in ok:
+            ok.append(name)
+    return ok, bad
+
+
+@DBOS.step()
+def step_collect_work(task_id: str, gen: int, job_id: str) -> dict:
+    """Результат «работы»: файлы output/ с разрешёнными расширениями и report.json — в закрытую папку ядра.
+    Никаких git, веток и PR: у «работы» нет пути в GitHub."""
+    from pathlib import Path
+    st = ctx.store
+    if ctx.is_stopped() or (st.task(task_id) or {}).get("status") in ctx_final():
+        return {"kind": "stopped"}
+    phase(task_id, "приём результата", gen=gen)
+    result_path = roles.results_dir() / f"{job_id}.tar"
+    if not result_path.exists():
+        return {"kind": "refused", "remarks": ["исполнитель не вернул результат"]}
+    tree = gitops.read_tar(result_path.read_bytes(), max_file=S.WORK_MAX_FILE, max_total=S.WORK_MAX_TOTAL)
+    remarks: list[str] = []
+    if tree.problems:
+        remarks.append("недопустимое в результате: " + "; ".join(sorted(set(tree.problems))[:5]))
+    out = {n[len("output/"):]: data for n, (data, _) in tree.files.items()
+           if n.startswith("output/") and "/" not in n[len("output/"):]}
+    taken = {n: d for n, d in out.items() if n.lower().endswith(S.WORK_RESULT_EXT) and not n.startswith(".")}
+    skipped = sorted(set(out) - set(taken))
+    if skipped:
+        remarks.append("в output/ файлы недопустимого вида: " + ", ".join(skipped[:5])
+                       + f". Разрешены {', '.join(S.WORK_RESULT_EXT)}")
+    if not taken:
+        remarks.append("в output/ нет файлов результата")
+    if len(taken) > S.WORK_MAX_RESULTS:
+        remarks.append(f"слишком много файлов результата: {len(taken)}, можно не больше {S.WORK_MAX_RESULTS}")
+    report = None
+    if "report.json" not in tree.files:
+        remarks.append("нет отчёта report.json")
+    else:
+        report, err = schemas.validate_report(tree.files["report.json"][0].decode(errors="replace"), task_id)
+        if err:
+            remarks.append(f"отчёт не по форме: {err}")
+    if remarks:
+        st.log(task_id, "результат отклонён", gen=gen, remarks=remarks)
+        return {"kind": "refused", "remarks": remarks}
+    d = S.WORK_DIR / task_id / f"v{gen}"
+    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name, data in taken.items():
+        roles._write(d / name, data, 0o600)
+    names = sorted(taken)
+    st.card_append(task_id, "work_versions", {"gen": gen, "dir": str(d), "files": names})
+    st.card_update(task_id, report=report, work_files=names, work_dir=str(d))
+    st.update_task(task_id, report=json.dumps(report, ensure_ascii=False)[:4000])
+    st.log(task_id, "результат принят ядром", gen=gen, files=len(names))
+    return {"kind": "ok", "files": names}
+
+
+def render_work(task_id: str, gen: int) -> dict:
+    """Текстовый вид файлов для архитекторов — отдельная работа в слоте исполнителя без модели и сети."""
+    res = run_role(task_id, f"{task_id}-render{gen}", roles.EXEC_SLOTS, {"role": "render", "purpose": "render",
+                                                                         "gen": gen}, S.RENDER_TIMEOUT_SEC)
+    if res["status"] != "ok":
+        return {"status": res["status"], "why": res.get("why", "")}
+    try:
+        files = json.loads(res["out"].get("result") or "{}").get("files") or []
+    except ValueError:
+        files = []
+    return {"status": "ok", "files": files if isinstance(files, list) else []}
+
+
+@DBOS.step()
+def step_deliver_work(task_id: str, verdicts: dict) -> None:
+    """Сдача «работы»: файлы владельцу в Telegram, короткий ответ, файлы остаются в закрытой папке ядра."""
+    from pathlib import Path
+    st = ctx.store
+    card_report = st.card(task_id).get("report") or {}
+    card = st.card_update(task_id, accepted=True, verdicts=verdicts, result_summary=card_report.get("summary", ""))
+    phase(task_id, "сдана", files=card.get("work_files"))
+    chat = ctx.owner_chat()
+    if not chat:
+        return
+    names = card.get("work_files") or []
+    ctx.tg.send(chat, "\n".join([
+        f"{task_id} готово ✅",
+        f"Что сделано: {card_report.get('summary', '')[:400]}",
+        f"Проверка: GPT — {verdicts['gpt']['verdict']}; Claude — {verdicts['claude']['verdict']}",
+        f"GPT: {verdicts['gpt'].get('summary', '')[:200]}",
+        f"Claude: {verdicts['claude'].get('summary', '')[:200]}",
+        "Файлы: " + ", ".join(names) + " — ниже. В GitHub ничего не отправлялось.",
+        usage_text(task_id)]))
+    for name in names:
+        p = Path(card["work_dir"]) / name
+        ctx.tg.send_document(chat, name, p.read_bytes(), caption=f"{task_id}: {name}")
+
+
+def review_work(task_id: str, gen: int) -> dict | str:
+    r = render_work(task_id, gen)
+    if r["status"] in ("stopped", "final"):
+        return r["status"]
+    rendered = r.get("files") or [{"name": "—", "error": f"разбор файлов не удался: {r.get('why', '')[:200]}"}]
+    report = step_work_report(task_id)
+    verdicts = {}
+    for who in ("gpt", "claude"):
+        v = arch(task_id, who, "verdict", gen, {"report": report, "rendered": rendered})
+        if isinstance(v, str):
+            return v
+        verdicts[who] = v
+    return verdicts
+
+
+@DBOS.step()
+def step_work_report(task_id: str) -> dict | None:
+    phase(task_id, "проверка")
+    return ctx.store.card(task_id).get("report")
 
 
 @DBOS.step()
@@ -363,8 +552,16 @@ def arch(task_id: str, who: str, purpose: str, n: int, spec_extra: dict) -> dict
 # ================================================================ совет
 @DBOS.step()
 def step_fix_plan(task_id: str, plan: dict) -> dict:
-    """Проверка плана кодом ядра: продолжение прошлой задачи, разрешённые пути, база, хеш версии."""
+    """Проверка плана кодом ядра: вид задачи, продолжение прошлой задачи, разрешённые пути, база, хеш версии."""
     st = ctx.store
+    kind = plan.get("kind") or "code"
+    attached = st.task_files(task_id)
+    if kind == "work":
+        return fix_work_plan(task_id, plan, attached)
+    if attached:
+        return {"ok": False, "why": "к задаче приложены файлы владельца, а совет выбрал вид «код»: материалы "
+                                    "владельца не должны попасть в публичный GitHub. Поставьте задачу заново "
+                                    "как работу с файлами"}
     gitops.fetch()
     ct = plan.get("continues_task") or ""
     pr_base = "main"
@@ -376,6 +573,8 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
             return {"ok": False, "why": f"задачи {ct} нет"}
         if not prev_card.get("accepted"):
             return {"ok": False, "why": f"задача {ct} не принята архитекторами — продолжать её нельзя"}
+        if prev_card.get("kind") == "work":
+            return {"ok": False, "why": f"задача {ct} — работа с файлами, её нельзя продолжать кодом в GitHub"}
         sha = gitops.remote_sha(branch)
         if not sha:
             return {"ok": False, "why": f"ветки задачи {ct} нет на GitHub"}
@@ -388,8 +587,37 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
     version = {"plan": plan, "base": base, "extra": extra}
     h = schemas.plan_hash(version)
     st.card_update(task_id, plan=plan, plan_hash=h, extra=extra, refused_paths=refused, task_base=base,
-                   pr_base=pr_base, continues=ct, branch=gitops.branch_name(task_id))
+                   pr_base=pr_base, continues=ct, branch=gitops.branch_name(task_id), kind="code")
     st.log(task_id, "план утверждён советом", hash=h[:12], continues=ct, extra=extra, refused=refused)
+    return {"ok": True, "hash": h}
+
+
+def fix_work_plan(task_id: str, plan: dict, attached: list[dict]) -> dict:
+    """«Работа»: имена файлов результата, продолжение прошлой «работы», хеш версии. Git не вызывается."""
+    st = ctx.store
+    names, bad = work_result_names(plan.get("files", []))
+    if not names:
+        return {"ok": False, "why": "в плане нет файлов результата допустимого вида ("
+                                    + ", ".join(S.WORK_RESULT_EXT) + ")"}
+    if len(names) > S.WORK_MAX_RESULTS:
+        return {"ok": False, "why": f"в плане больше {S.WORK_MAX_RESULTS} файлов результата"}
+    ct = plan.get("continues_task") or ""
+    prev = None
+    if ct:
+        prev_card = st.card(ct)
+        if not st.task(ct) or ct == task_id:
+            return {"ok": False, "why": f"задачи {ct} нет"}
+        if prev_card.get("kind") != "work":
+            return {"ok": False, "why": f"задача {ct} — код в GitHub, её нельзя продолжать работой с файлами"}
+        if not prev_card.get("accepted") or not prev_card.get("work_dir"):
+            return {"ok": False, "why": f"задача {ct} не принята архитекторами — продолжать её нельзя"}
+        prev = {"task": ct, "dir": prev_card["work_dir"], "files": prev_card.get("work_files") or []}
+    plan = dict(plan, files=names)
+    version = {"plan": plan, "kind": "work", "inputs": [f.get("sha256") for f in attached], "prev": prev}
+    h = schemas.plan_hash(version)
+    st.card_update(task_id, plan=plan, plan_hash=h, kind="work", work_prev=prev, continues=ct, branch=None,
+                   extra=[], refused_paths=bad)
+    st.log(task_id, "план утверждён советом", hash=h[:12], kind="work", continues=ct, results=len(names))
     return {"ok": True, "hash": h}
 
 
@@ -439,14 +667,24 @@ def card_text(task_id: str, card: dict, gen: int, kind: str, remarks: list[str])
     lines = [f"{task_id} · {'план готов' if kind == 'start' else f'доработка {gen - 1}'} · GPT ✓ Claude ✓",
              f"Цель: {p['goal'][:300]}"]
     lines += ["Шаги:"] + [f"{i}) {s[:160]}" for i, s in enumerate(p["steps"][:6], 1)]
-    files = list(S.DEFAULT_ALLOWED) + list(card.get("extra", []))
-    lines.append("Меняет только: " + ", ".join(files))
+    if card.get("kind") == "work":
+        lines.append("Вид: работа — результат файлами вам в Telegram, в GitHub ничего не уходит.")
+        lines.append("Файлы результата: " + ", ".join(p.get("files", [])[:10]))
+        att = ctx.store.task_files(task_id)
+        if att:
+            lines.append("Ваши файлы: " + ", ".join(f["name"] for f in att[:10]))
+    else:
+        files = list(S.DEFAULT_ALLOWED) + list(card.get("extra", []))
+        lines.append("Вид: код — песочница, ветка и PR в GitHub.")
+        lines.append("Меняет только: " + ", ".join(files))
     if p.get("keep_out"):
         lines.append("Не трогаем: " + "; ".join(x[:80] for x in p["keep_out"][:4]))
     if p.get("risks"):
         lines.append("Риски: " + "; ".join(x[:100] for x in p["risks"][:3]))
     lines.append("Проверка: " + "; ".join(x[:100] for x in p["criteria"][:4]))
-    if card.get("continues"):
+    if card.get("continues") and card.get("kind") == "work":
+        lines.append(f"Продолжает задачу {card['continues']}: новая версия на основе её файлов")
+    elif card.get("continues"):
         lines.append(f"Продолжает задачу {card['continues']} (от её ветки, её PR ещё может быть не влит)")
     if p.get("owner_questions"):
         lines.append("Вопросы вам: " + " ".join(p["owner_questions"][:3]))
@@ -691,6 +929,8 @@ def usage_text(task_id: str) -> str:
     tok_in = tok_out = 0
     runs = {"gpt": 0, "claude": 0, "exec": 0}
     for u in card.get("usage_log", []):
+        if "-render" in u.get("job", ""):          # разбор файлов «работы» — без модели, не расход
+            continue
         us = u.get("usage") or {}
         tok_in += int(us.get("input_tokens") or 0) + int(us.get("cache_read_input_tokens") or 0) \
             + int(us.get("cache_creation_input_tokens") or 0)
@@ -737,6 +977,23 @@ def launch_flow(task_id: str) -> str:
             remarks = [f"исполнитель не закончил работу: {ex.get('why', '')}"]
             step_note(task_id, gen, remarks)
             continue
+        if step_kind(task_id) == "work":
+            col = step_collect_work(task_id, gen, ex["job_id"])
+            if col["kind"] == "stopped":
+                return "stopped"
+            if col["kind"] == "refused":
+                remarks = col["remarks"]
+                step_note(task_id, gen, remarks)
+                continue
+            v = review_work(task_id, gen)
+            if isinstance(v, str):
+                return v
+            if all(x["verdict"] == "ПРИНЯТЬ" for x in v.values()):
+                step_deliver_work(task_id, v)
+                return "done"
+            remarks = [f"{WHO[w]}: {r}" for w, x in v.items() for r in x.get("remarks", [])][:10]
+            step_note(task_id, gen, remarks)
+            continue
         sub = step_submit(task_id, gen, ex["job_id"], int(ex["out"].get("finished") or 0) or step_now())
         if sub["kind"] == "stopped":
             return "stopped"
@@ -763,6 +1020,11 @@ def launch_flow(task_id: str) -> str:
     step_fail(task_id, "не сдано", f"{task_id}: не сдано после {S.REWORK_ROUNDS} кругов доработки.\nПричины: "
               + "; ".join(r[:150] for r in remarks[:5]) + usage_suffix(task_id))
     return "not_delivered"
+
+
+@DBOS.step()
+def step_kind(task_id: str) -> str:
+    return ctx.store.card(task_id).get("kind") or "code"
 
 
 def usage_suffix(task_id: str) -> str:

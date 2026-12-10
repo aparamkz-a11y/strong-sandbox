@@ -34,8 +34,9 @@ BOT_TOKEN = "1234567890:AAH" + "t" * 32
 OWNER_PHONE = "+7 701 555 44 33"
 
 
-def plan(goal="калькулятор веса", files=("sandbox/metal.py", "tests/sandbox/test_metal.py"), continues=""):
-    return {"goal": goal, "steps": ["написать функции", "написать тесты"], "files": list(files),
+def plan(goal="калькулятор веса", files=("sandbox/metal.py", "tests/sandbox/test_metal.py"), continues="",
+         kind="code"):
+    return {"kind": kind, "goal": goal, "steps": ["написать функции", "написать тесты"], "files": list(files),
             "keep_out": ["core/"], "risks": ["округление"], "criteria": ["pytest зелёный"],
             "continues_task": continues, "owner_questions": [], "cost_estimate": "1 запуск исполнителя"}
 
@@ -77,6 +78,26 @@ class World:
         self.voice_text = "задача: сделай калькулятор"
         self.prs: dict[str, dict] = {}
         self.checks = "success"
+        self.tg_files: dict[str, bytes] = {}   # файлы владельца в «Telegram»: номер → содержимое
+        self.downloads: list[str] = []          # какие файлы ядро скачало
+        self.docs: list[dict] = []              # файлы, которые ядро отправило владельцу
+
+    def say_file(self, user: int, name: str, data: bytes, caption: str = "", photo: bool = False):
+        with self.lock:
+            uid = self.next_id
+            self.next_id += 1
+            fid = f"doc-{uid}"
+            self.tg_files[fid] = data
+            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}}
+            if photo:
+                msg["photo"] = [{"file_id": f"{fid}-small", "file_size": 10, "width": 90},
+                                {"file_id": fid, "file_size": len(data), "width": 800}]
+            else:
+                msg["document"] = {"file_id": fid, "file_name": name, "file_size": len(data)}
+            if caption:
+                msg["caption"] = caption
+            self.updates.append({"update_id": uid, "message": msg})
+            return uid
 
     def say(self, user: int, text: str = "", voice: bool = False):
         with self.lock:
@@ -154,6 +175,15 @@ class World:
         if kind == "voice":
             assert files["audio.ogg"] == b"OggS-fake-voice"
             return {"ok": True, "result": self.voice_text}, None
+        if kind == "render":                     # настоящий разбор файлов (office/render.py)
+            import tempfile
+            sys.path.insert(0, str(ROOT / "office"))
+            import render
+            with tempfile.TemporaryDirectory() as d:
+                for name, data in untar(files["input.tar"]).items():
+                    (Path(d) / name).parent.mkdir(parents=True, exist_ok=True)
+                    (Path(d) / name).write_bytes(data if isinstance(data, bytes) else data.encode())
+                return {"ok": True, "result": json.dumps({"files": render.render(Path(d))}, ensure_ascii=False)}, None
         raise AssertionError(kind)
 
 
@@ -162,7 +192,11 @@ def untar(blob: bytes) -> dict:
     with tarfile.open(fileobj=io.BytesIO(blob)) as tf:
         for m in tf.getmembers():
             if m.isfile():
-                out[m.name] = tf.extractfile(m).read().decode()
+                data = tf.extractfile(m).read()
+                try:
+                    out[m.name] = data.decode()
+                except UnicodeDecodeError:          # Excel, Word, PDF — как есть
+                    out[m.name] = data
     return out
 
 
@@ -170,7 +204,7 @@ def make_tar(files: dict) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:") as tf:
         for name, text in sorted(files.items()):
-            data = text.encode()
+            data = text.encode() if isinstance(text, str) else text
             ti = tarfile.TarInfo(name)
             ti.size, ti.mode = len(data), 0o644
             tf.addfile(ti, io.BytesIO(data))
@@ -208,7 +242,21 @@ class Handler(BaseHTTPRequestHandler):
                 W.updates = [x for x in W.updates if x["update_id"] >= offset]
                 return self._json(200, {"ok": True, "result": list(W.updates)})
         if u.path.endswith("/getFile"):
+            fid = q.get("file_id", [""])[0]
+            if fid in W.tg_files:
+                return self._json(200, {"ok": True, "result": {"file_path": f"documents/{fid}",
+                                                               "file_size": len(W.tg_files[fid])}})
             return self._json(200, {"ok": True, "result": {"file_path": "voice/f1.oga", "file_size": 15}})
+        if f"/file/bot{BOT_TOKEN}/documents/" in u.path:
+            fid = u.path.rsplit("/", 1)[1]
+            body = W.tg_files[fid]
+            with W.lock:
+                W.downloads.append(fid)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if u.path.endswith(f"/file/bot{BOT_TOKEN}/voice/f1.oga"):
             body = b"OggS-fake-voice"
             self.send_response(200)
@@ -241,6 +289,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
+        if u.path.endswith("/sendDocument"):
+            import email
+            n = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(n)
+            msg = email.message_from_bytes(b"Content-Type: " + self.headers["Content-Type"].encode() + b"\r\n\r\n" + raw)
+            doc = {}
+            for part in msg.get_payload():
+                name = part.get_param("name", header="content-disposition")
+                if name == "document":
+                    doc["filename"], doc["data"] = part.get_filename(), part.get_payload(decode=True)
+                else:
+                    doc[name] = part.get_payload(decode=True).decode()
+            assert doc["chat_id"] == str(OWNER)
+            with W.lock:
+                W.docs.append(doc)
+            return self._json(200, {"ok": True})
         data = self._body()
         if u.path.endswith("/sendMessage"):
             assert data["chat_id"] == OWNER

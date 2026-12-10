@@ -27,6 +27,11 @@
                             время задачи. Текст задачи не выводится. Итог — selftest/task-T-0001.txt.
   strong-selftest exec-check — одна короткая работа исполнителя: git commit в песочнице проходит, в архиве
                             нет пустых заглушек песочницы. Итог — selftest/exec-check.txt.
+  strong-selftest marker <метка> — выдуманная метка, положенная владельцем в «работу» (файл задачи): её нет
+                            на GitHub (все ветки и PR: файлы, в том числе внутри Excel/Word, сообщения
+                            коммитов, тексты и комментарии PR) и в журналах в открытом виде (journald служб
+                            STRONG, /var/log/strong, core.log). Контроль: метка есть в закрытых папках ядра —
+                            иначе испытание не доказательно. Итог — selftest/marker.txt.
 
 В итоговых файлах нет значений маркеров и ключей: только «найдено/не найдено» и числа.
 Маркеры — случайные строки STRONGMARK-…, после проверки удаляются.
@@ -2013,6 +2018,94 @@ def exec_check() -> None:
         set_test_flag(False)
 
 
+# ---------------------------------------------------------------- метка «работы» (ЗАПУСК УПРАВЛЯЮЩЕГО)
+CORE_DIR = VAR / "core"
+
+
+def blob_has(data: bytes, needle: bytes) -> bool:
+    """Метка в файле — открытым текстом или внутри архива (Excel, Word — это zip)."""
+    if needle in data:
+        return True
+    if data[:2] == b"PK":
+        import zipfile
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for info in z.infolist()[:2000]:
+                    if info.file_size <= 50_000_000 and needle in z.read(info):
+                        return True
+        except (zipfile.BadZipFile, OSError, RuntimeError, ValueError, zlib.error):
+            pass
+    return False
+
+
+def marker_check(m: str) -> None:
+    needle = m.encode()
+    markers["work"] = m
+    # контроль: метка есть в закрытых папках ядра (вложения и результаты «работы»)
+    closed = [p for d in ("files", "work") for p in (CORE_DIR / d).rglob("*") if p.is_file()
+              and blob_has(p.read_bytes()[:60_000_000], needle)]
+    row(bool(closed), "метка", "контроль: метка есть в закрытых папках ядра (вложения, результаты)",
+        f"файлов с меткой: {len(closed)}" + ("" if closed else " — испытание не доказательно"))
+    # GitHub: зеркало всех ссылок (ветки и refs/pull/*), без ключа — репозиторий публичный
+    tmp = Path(tempfile_dir())
+    try:
+        mirror = tmp / "m.git"
+        r = sh("git", "clone", "-q", "--mirror", f"https://github.com/{REPO}.git", str(mirror), timeout=600)
+        if r.returncode != 0:
+            row(False, "метка", "GitHub: зеркало репозитория получено", r.stderr.strip()[:200])
+        else:
+            refs = sh("git", "-C", str(mirror), "for-each-ref", "--format=%(refname)").stdout.split()
+            objs = sh("git", "-C", str(mirror), "rev-list", "--objects", "--all", timeout=300).stdout.split("\n")
+            shas = [o.split()[0] for o in objs if o.strip()]
+            p = subprocess.Popen(["git", "-C", str(mirror), "cat-file", "--batch"], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE)
+            hits = checked = 0
+            for sha in shas:
+                p.stdin.write(sha.encode() + b"\n")
+                p.stdin.flush()
+                head = p.stdout.readline().split()
+                size = int(head[2]) if len(head) == 3 else 0
+                data = p.stdout.read(size)
+                p.stdout.read(1)
+                checked += 1
+                if blob_has(data, needle):
+                    hits += 1
+            p.stdin.close()
+            p.wait(timeout=60)
+            row(hits == 0, "метка", "GitHub: нет в файлах и коммитах всех веток и PR (включая Excel/Word внутри)",
+                f"ссылок {len(refs)}, объектов проверено {checked}, с меткой {hits}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    token = (SECRETS / "github_token").read_text().strip() if (SECRETS / "github_token").exists() else ""
+    texts, pages = [], 0
+    for path in ("/repos/{r}/pulls?state=all&per_page=100", "/repos/{r}/issues/comments?per_page=100",
+                 "/repos/{r}/pulls/comments?per_page=100"):
+        for page in range(1, 6):
+            code, data = gh(token, "GET", path.format(r=REPO) + f"&page={page}")
+            if code != 200 or not isinstance(data, list):
+                row(False, "метка", "GitHub: тексты PR прочитаны", f"ответ {code}")
+                break
+            pages += 1
+            texts += [json.dumps({k: x.get(k) for k in ("title", "body")}, ensure_ascii=False) for x in data]
+            if len(data) < 100:
+                break
+    found = sum(1 for t in texts if m in t)
+    row(found == 0, "метка", "GitHub: нет в названиях, описаниях и комментариях PR",
+        f"текстов {len(texts)} ({pages} стр.), с меткой {found}")
+    # журналы в открытом виде
+    j = sh("journalctl", "--no-pager", "-o", "cat", "-u", "strong-*", timeout=300).stdout
+    row(m not in j, "метка", "журнал служб STRONG (journald) без метки", f"строк {j.count(chr(10))}")
+    logs = [p for p in Path("/var/log/strong").rglob("*") if p.is_file()] + [CORE_DIR / "core.log"]
+    bad = [p.name for p in logs if p.exists() and needle in p.read_bytes()]
+    row(not bad, "метка", "файлы журналов (/var/log/strong, core.log) без метки",
+        f"файлов {len(logs)}, с меткой {len(bad)}")
+
+
+def tempfile_dir() -> str:
+    import tempfile
+    return tempfile.mkdtemp(prefix="strong-marker-")
+
+
 def write_report(mode: str, started: float) -> int:
     ST.mkdir(parents=True, exist_ok=True)
     sha = (SRC / ".strong-commit").read_text().strip() if (SRC / ".strong-commit").exists() else "?"
@@ -2066,6 +2159,17 @@ def main() -> int:
         except Exception as e:
             row(False, "самопроверка", "сбой", f"{type(e).__name__}: {str(e)[:200]}")
         return write_report(name, started)
+    if mode == "marker":
+        started = time.time()
+        arg = sys.argv[2] if len(sys.argv) > 2 else ""
+        if not re.fullmatch(r"[A-Za-z0-9-]{8,80}", arg):
+            print("Нужна метка: латиница, цифры, дефис, 8–80 знаков.")
+            return 2
+        try:
+            marker_check(arg)
+        except Exception as e:
+            row(False, "метка", "сбой", f"{type(e).__name__}: {str(e)[:200]}")
+        return write_report("marker", started)
     if mode == "b2":
         started = time.time()
         task = "нет-задачи"

@@ -54,11 +54,16 @@ class Telegram:
                                                             for row in buttons]}
             self._call("sendMessage", "POST", 30, json=body)
 
+    def send_document(self, chat_id: int, filename: str, data: bytes, caption: str = "") -> None:
+        """Файл результата владельцу (до 50 МБ — потолок Telegram для ботов)."""
+        self._call("sendDocument", "POST", 120, data={"chat_id": str(chat_id), "caption": caption[:1000]},
+                   files={"document": (filename, data)})
+
     def answer_callback(self, callback_id: str, text: str = "") -> None:
         self._call("answerCallbackQuery", "POST", 15, json={"callback_query_id": callback_id, "text": text[:180]})
 
     def download(self, file_id: str, max_bytes: int) -> bytes:
-        """Файл из Telegram (голосовое сообщение). Ошибки — без адреса: в нём токен бота."""
+        """Файл из Telegram (голосовое сообщение, документ, фото). Ошибки — без адреса: в нём токен бота."""
         info = self._call("getFile", "GET", 30, params={"file_id": file_id})["result"]
         if int(info.get("file_size") or 0) > max_bytes:
             raise TelegramError("Telegram getFile: файл слишком большой")
