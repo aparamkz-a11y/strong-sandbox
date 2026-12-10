@@ -890,8 +890,44 @@ def gh(token: str, method: str, path: str, body: dict | None = None) -> tuple[in
             return e.code, json.loads(e.read() or b"{}")
         except ValueError:
             return e.code, {}
-    except OSError:
+    except OSError as e:
+        # «ответ 0» без причины не объяснить: запоминаем вид сетевой ошибки (ключа в ней нет — только адрес и текст).
+        global GH_LAST_ERROR
+        GH_LAST_ERROR = f"{type(e).__name__}: {e}"[:200]
         return 0, {}
+
+
+GH_LAST_ERROR = ""
+
+
+def gh_retry(token: str, path: str, tries: int = 3, pause: float = 5.0) -> tuple[int, dict | list]:
+    """GET с повтором при сетевой ошибке (0) и ответе 5xx; отказ GitHub (4xx) не повторяется."""
+    code, data = 0, {}
+    for i in range(tries):
+        code, data = gh(token, "GET", path)
+        if code and code < 500:
+            break
+        if i + 1 < tries:
+            time.sleep(pause)
+    return code, data
+
+
+def pr_texts(token: str, pause: float = 5.0) -> tuple[list[str], int, str]:
+    """Названия, описания PR и комментарии. Третье значение — причина, если что-то не прочитано («» — всё прочитано)."""
+    texts, pages = [], 0
+    for path in ("/repos/{r}/pulls?state=all&per_page=100", "/repos/{r}/issues/comments?per_page=100",
+                 "/repos/{r}/pulls/comments?per_page=100"):
+        for page in range(1, 6):
+            url = path.format(r=REPO) + f"&page={page}"
+            code, data = gh_retry(token, url, pause=pause)
+            if code != 200 or not isinstance(data, list):
+                why = f"ответ {code}" + (f" ({GH_LAST_ERROR})" if code == 0 and GH_LAST_ERROR else "")
+                return texts, pages, f"{url.split('?')[0].rsplit('/', 1)[-1]}: {why}"
+            pages += 1
+            texts += [json.dumps({k: x.get(k) for k in ("title", "body")}, ensure_ascii=False) for x in data]
+            if len(data) < 100:
+                break
+    return texts, pages, ""
 
 
 def refused(code: int, data: dict) -> bool:
@@ -2020,6 +2056,7 @@ def exec_check() -> None:
 
 # ---------------------------------------------------------------- метка «работы» (ЗАПУСК УПРАВЛЯЮЩЕГО)
 CORE_DIR = VAR / "core"
+LOG_DIR = Path("/var/log/strong")
 
 
 def blob_has(data: bytes, needle: bytes) -> bool:
@@ -2077,25 +2114,15 @@ def marker_check(m: str) -> None:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     token = (SECRETS / "github_token").read_text().strip() if (SECRETS / "github_token").exists() else ""
-    texts, pages = [], 0
-    for path in ("/repos/{r}/pulls?state=all&per_page=100", "/repos/{r}/issues/comments?per_page=100",
-                 "/repos/{r}/pulls/comments?per_page=100"):
-        for page in range(1, 6):
-            code, data = gh(token, "GET", path.format(r=REPO) + f"&page={page}")
-            if code != 200 or not isinstance(data, list):
-                row(False, "метка", "GitHub: тексты PR прочитаны", f"ответ {code}")
-                break
-            pages += 1
-            texts += [json.dumps({k: x.get(k) for k in ("title", "body")}, ensure_ascii=False) for x in data]
-            if len(data) < 100:
-                break
+    texts, pages, why = pr_texts(token)
     found = sum(1 for t in texts if m in t)
-    row(found == 0, "метка", "GitHub: нет в названиях, описаниях и комментариях PR",
-        f"текстов {len(texts)} ({pages} стр.), с меткой {found}")
+    # Не прочитали — не доказали: строка ❌, а не ✅ с «текстов 0».
+    row(found == 0 and not why, "метка", "GitHub: нет в названиях, описаниях и комментариях PR",
+        f"текстов {len(texts)} ({pages} стр.), с меткой {found}" + (f"; не прочитано — {why}" if why else ""))
     # журналы в открытом виде
     j = sh("journalctl", "--no-pager", "-o", "cat", "-u", "strong-*", timeout=300).stdout
     row(m not in j, "метка", "журнал служб STRONG (journald) без метки", f"строк {j.count(chr(10))}")
-    logs = [p for p in Path("/var/log/strong").rglob("*") if p.is_file()] + [CORE_DIR / "core.log"]
+    logs = [p for p in LOG_DIR.rglob("*") if p.is_file()] + [CORE_DIR / "core.log"]
     bad = [p.name for p in logs if p.exists() and needle in p.read_bytes()]
     row(not bad, "метка", "файлы журналов (/var/log/strong, core.log) без метки",
         f"файлов {len(logs)}, с меткой {len(bad)}")

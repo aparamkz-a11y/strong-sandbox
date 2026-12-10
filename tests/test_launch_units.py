@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import io
+import types
 import json
 import os
 import re
@@ -801,3 +802,40 @@ def test_core_does_not_parse_owner_files():
     for p in sorted((ROOT / "core").glob("*.py")):
         text = p.read_text(encoding="utf-8")
         assert not re.search(r"^\s*(import|from)\s+(openpyxl|docx|fpdf|pypdf|lxml|PIL)\b", text, re.M), p.name
+
+
+def test_selftest_marker_pr_texts_retry_and_fail_closed(monkeypatch):
+    """strong-selftest marker: сетевой сбой GitHub повторяется; если тексты PR так и не прочитаны —
+    строка ❌ с причиной, а не ✅ с «текстов 0»."""
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_marker_gh")
+    calls = []
+
+    def flaky(token, method, path, body=None):
+        calls.append(path)
+        if "/pulls?" in path and len(calls) == 1:
+            m.GH_LAST_ERROR = "TimeoutError: The read operation timed out"
+            return 0, {}
+        return 200, ([{"title": "t", "body": "b ZZMARK-x-1"}] if "/pulls?" in path else [])
+    monkeypatch.setattr(m, "gh", flaky)
+    texts, pages, why = m.pr_texts("", pause=0)
+    assert why == "" and pages == 3 and len(texts) == 1 and len(calls) == 4
+
+    monkeypatch.setattr(m, "gh", lambda *a, **k: (setattr(m, "GH_LAST_ERROR", "ConnectionResetError: x") or (0, {})))
+    texts, pages, why = m.pr_texts("", pause=0)
+    assert texts == [] and why == "pulls: ответ 0 (ConnectionResetError: x)"
+    assert m.gh_retry("", "/x", tries=3, pause=0) == (0, {})
+
+    seen = []
+    monkeypatch.setattr(m, "gh", lambda *a, **k: (seen.append(1) or (403, {"message": "no"})))
+    assert m.gh_retry("", "/x", tries=3, pause=0)[0] == 403 and len(seen) == 1   # 4xx не повторяется
+
+    # строка в отчёте: не прочитано → ❌
+    m.rows.clear()
+    monkeypatch.setattr(m, "pr_texts", lambda token, pause=5.0: ([], 0, "pulls: ответ 0 (TimeoutError: t)"))
+    monkeypatch.setattr(m, "sh", lambda *a, **k: types.SimpleNamespace(stdout="", stderr="нет сети", returncode=1))
+    monkeypatch.setattr(m, "CORE_DIR", Path("/nonexistent-core"))
+    monkeypatch.setattr(m, "SECRETS", Path("/nonexistent-secrets"))
+    monkeypatch.setattr(m, "LOG_DIR", Path("/nonexistent-logs"))
+    m.marker_check("ZZMARK-test-1234")
+    r = [x for x in m.rows if "названиях" in x[2]]
+    assert r and r[0][0] is False and "не прочитано" in r[0][3], m.rows
