@@ -2,3 +2,7 @@ dbos==3.7.0
 requests==2.34.2
 cryptography==50.0.2
 pytest==9.2.0
+
+# Программы для файлов «работы» (office/requirements.in): CI ставит только этот файл, и тесты «работы»
+# идут с ними. Само ядро их не импортирует — файлы владельца разбирает office/render.py в слоте исполнителя.
+-r ../office/requirements.in

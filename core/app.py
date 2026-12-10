@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -321,8 +322,9 @@ def step_hermes(update_id: int, user_text: str) -> dict:
                 "retry_at": None, "accepted": store.turn_tasks(update_id)}
     hermes = clients.Hermes(S.HERMES_URL, S.read_secret_file(S.HERMES_KEY_FILE))
     with _turn_lock:
-        messages = store.last_history(S.HISTORY_TURNS) + [
-            {"role": "user", "content": f"{user_text}\n\n{turn_marker(update_id)}"}]
+        note = files_note() if S.LAUNCH else ""
+        content = "\n\n".join(p for p in (user_text, note, turn_marker(update_id)) if p)
+        messages = store.last_history(S.HISTORY_TURNS) + [{"role": "user", "content": content}]
         failure = None
         turn_open(update_id)
         try:
@@ -371,6 +373,10 @@ def step_new_task(text: str, key: str | None = None, turn_id: int | None = None,
         event("task_replayed", task_id=task_id, key=key)
         return {"ok": True, "task_id": task_id, "existing": True}
     event("task_created", task_id=task_id)
+    if S.LAUNCH:
+        files = store.attach_pending(task_id, S.ATTACH_PENDING_SEC)
+        if files:
+            store.log(task_id, "вложения", files=[f["name"] for f in files])
     return {"ok": True, "task_id": task_id, "existing": False}
 
 
@@ -527,8 +533,23 @@ def handle_update(update_id: int) -> str:
             step_send(chat_id, "Связь с ядром STRONG установлена. Я отвечаю только вам и только в этом личном чате.")
         return outcome
     if str(user_id) != owner or str(chat_id) != step_get_owner_chat() or chat_type != "private":
+        if kind == "pair":
+            step_drop_pair_code()          # О3: владелец уже есть — выданный код больше не действует
         step_event("ignored_not_owner_chat", user_id=user_id, chat_type=chat_type)
         return "ignored"
+
+    if S.LAUNCH and step_has_files(update_id):
+        got = step_fetch_files(update_id)
+        lines = []
+        if got["got"]:
+            lines.append("Файл получен: " + ", ".join(got["got"]) + ".")
+        lines += [f"Файл {n} не принят: {why}." for n, why in got["failed"]]
+        if not text:
+            lines.append("Напишите, что с ним сделать, — я поставлю задачу, результат пришлю файлом.")
+            step_send(chat_id, " ".join(lines))
+            return "file"
+        if got["failed"]:
+            step_send(chat_id, " ".join(lines))
 
     if not text and S.LAUNCH and step_has_voice(update_id):
         text = launch.transcribe(update_id)       # локально, роль voice без сети
@@ -550,6 +571,7 @@ def handle_update(update_id: int) -> str:
         step_send(chat_id, step_status_text())
         return "status"
     if kind == "pair":
+        step_drop_pair_code()
         step_send(chat_id, "Связь уже установлена.")
         return "already"
     if kind == "task":
@@ -603,6 +625,14 @@ def step_get_owner_chat() -> str | None:
 @DBOS.step()
 def step_event(name: str, **data) -> None:
     event(name, **data)
+
+
+@DBOS.step()
+def step_drop_pair_code() -> None:
+    """Сопряжение уже есть: код, выданный strong-secrets, сразу перестаёт действовать (О3)."""
+    if S.PAIR_CODE_FILE.exists():
+        S.PAIR_CODE_FILE.unlink(missing_ok=True)
+        event("pair_code_dropped")
 
 
 @DBOS.step()
@@ -711,6 +741,88 @@ def start_task(task_id: str) -> None:
 
 
 # ---------------------------------------------------------------- приём Telegram
+SAFE_NAME_RE = re.compile(r"[^\w.\- ()\[\]+,=№]", re.U)
+
+
+def safe_name(name: str, fallback: str) -> str:
+    """Имя файла без папок, управляющих знаков и точек в начале; не длиннее 120 знаков."""
+    base = (name or "").replace("\\", "/").split("/")[-1]
+    base = SAFE_NAME_RE.sub("_", base).strip(" .")
+    if len(base) > 120:
+        stem, dot, ext = base.rpartition(".")
+        base = (stem[:110] + dot + ext[:9]) if dot else base[:120]
+    return base or fallback
+
+
+def message_files(msg: dict, uid: int) -> list[tuple[str, str, int]]:
+    """Документ или фото из сообщения: (номер файла Telegram, имя, размер)."""
+    out = []
+    doc = msg.get("document") or {}
+    if doc.get("file_id"):
+        out.append((str(doc["file_id"])[:300], safe_name(str(doc.get("file_name") or ""), f"file-{uid}"),
+                    int(doc.get("file_size") or 0)))
+    photos = [p for p in (msg.get("photo") or []) if isinstance(p, dict) and p.get("file_id")]
+    if photos:
+        best = max(photos, key=lambda p: (int(p.get("file_size") or 0), int(p.get("width") or 0)))
+        out.append((str(best["file_id"])[:300], f"photo-{uid}.jpg", int(best.get("file_size") or 0)))
+    return out
+
+
+def kb(size) -> str:
+    size = int(size or 0)
+    return f"{size / 1024 / 1024:.1f} МБ" if size >= 1024 * 1024 else f"{max(1, size // 1024)} КБ"
+
+
+@DBOS.step()
+def step_fetch_files(update_id: int) -> dict:
+    """Скачать файлы сообщения владельца в закрытую папку ядра. Повтор шага не скачивает второй раз."""
+    got, failed = [], []
+    for f in store.update_files(update_id):
+        if f["path"]:
+            got.append(f["name"])
+            continue
+        try:
+            if int(f["size"] or 0) > S.MAX_ATTACH_BYTES:
+                raise clients.TelegramError("Telegram getFile: файл слишком большой")
+            data = tg.download(store_file_id(f["id"]), S.MAX_ATTACH_BYTES)
+            d = S.FILES_DIR / str(int(update_id))
+            d.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path = d / f["name"]
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, data)
+            finally:
+                os.close(fd)
+            store.file_saved(f["id"], str(path), hashlib.sha256(data).hexdigest(), len(data))
+            got.append(f["name"])
+        except clients.TelegramError as e:
+            store.file_failed(f["id"], str(e))
+            failed.append((f["name"], "больше 20 МБ" if "большой" in str(e) else "не скачался"))
+    if got or failed:
+        event("files_received", update_id=update_id, saved=len(got), failed=len(failed))
+    return {"got": got, "failed": failed}
+
+
+def store_file_id(row_id: int) -> str:
+    row = store._x("SELECT file_id FROM files WHERE id=?", (row_id,)).fetchone()
+    return row[0] if row else ""
+
+
+@DBOS.step()
+def step_has_files(update_id: int) -> bool:
+    return bool(store.update_files(update_id))
+
+
+def files_note() -> str:
+    """Для Стронга: какие файлы владельца ждут задачи (имена и размеры; содержимое модели не видит)."""
+    pending = store.pending_files(S.ATTACH_PENDING_SEC)
+    if not pending:
+        return ""
+    return ("[STRONG вложения владельца, ещё не в задаче: " + "; ".join(f"{f['name']} ({kb(f['size'])})"
+                                                                       for f in pending[:10])
+            + ". Задача, которую ты поставишь, получит их; результат будет файлами.]")
+
+
 def from_owner(user_id, chat_id, chat_type: str) -> bool:
     owner, chat = store.get("owner_user_id"), store.get("owner_chat_id")
     return bool(owner) and str(user_id) == owner and str(chat_id) == chat and chat_type == "private"
@@ -754,13 +866,16 @@ def poll_loop(stop_event: threading.Event) -> None:
                 else:
                     msg = u.get("message") or {}
                     sender = msg.get("from") or {}
-                    text = msg.get("text") or ""
+                    text = msg.get("text") or (msg.get("caption") or "" if S.LAUNCH else "")
                     voice = msg.get("voice") if S.LAUNCH else None
                 chat = msg.get("chat") or {}
                 user_id, chat_id, chat_type = sender.get("id", 0), chat.get("id", 0), chat.get("type", "")
                 store.save_update(uid, chat_id, chat_type, user_id, text)
                 if voice and not text and voice.get("file_id"):
                     store.save_voice(uid, str(voice["file_id"])[:300], int(voice.get("duration") or 0))
+                if S.LAUNCH and not u.get("callback_query"):
+                    for file_id, name, size in message_files(msg, uid):
+                        store.save_file(uid, file_id, name, size)   # скачивается только у владельца
                 dispatch_update(uid, text, user_id, chat_id, chat_type)
                 store.set("tg_offset", uid + 1)                   # подтверждаем только после записи
         except clients.TelegramError as e:

@@ -113,8 +113,8 @@ def _junk(path: str) -> bool:
     return any(p in JUNK_PARTS for p in parts) or path.endswith((".pyc", ".pyo"))
 
 
-def read_tar(blob: bytes) -> Tree:
-    """Дерево файлов из tar без распаковки на диск."""
+def read_tar(blob: bytes, max_file: int = MAX_FILE, max_total: int = MAX_TOTAL) -> Tree:
+    """Дерево файлов из tar без распаковки на диск. Потолки по умолчанию — для кода; «работа» передаёт свои."""
     t = Tree()
     total = 0
     try:
@@ -140,11 +140,11 @@ def read_tar(blob: bytes) -> Tree:
             if not m.isfile():
                 t.problems.append(f"не обычный файл: {name}")
                 continue
-            if m.size > MAX_FILE:
+            if m.size > max_file:
                 t.problems.append(f"слишком большой файл: {name}")
                 continue
             total += m.size
-            if total > MAX_TOTAL or len(t.files) >= MAX_FILES:
+            if total > max_total or len(t.files) >= MAX_FILES:
                 t.problems.append("слишком много данных")
                 break
             f = tf.extractfile(m)

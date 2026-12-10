@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.machinery
 import importlib.util
 import io
+import types
 import json
 import os
 import re
@@ -154,13 +155,13 @@ print(json.dumps({{"type": "result", "is_error": False, "result": "готово 
     token_file = tmp_path / "token"
     token_file.write_text(TOKEN + "\n")
 
-    def run(slot, job, files):
+    def run(slot, job, files, extra_env=None):
         d = jobs / slot
         for k, v in files.items():
             (d / k).write_bytes(v)
         (d / "job.json").write_text(json.dumps(job))
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "STRONG_JOBS_DIR": str(jobs), "STRONG_OUT_DIR": str(out),
-               "STRONG_BIN_DIR": str(bindir), "STRONG_SRC_DIR": str(ROOT), "STRONG_REPO": REPO}
+               "STRONG_BIN_DIR": str(bindir), "STRONG_SRC_DIR": str(ROOT), "STRONG_REPO": REPO, **(extra_env or {})}
         with open(token_file) as stdin:
             r = subprocess.run([sys.executable, "-I", str(ROOT / "bin/strong-role"), slot], stdin=stdin, env=env,
                                capture_output=True, text=True, timeout=60)
@@ -206,6 +207,29 @@ def test_role_exec_gets_key_through_pipe_not_environment(role):
     assert not {".env", ".env.local", ".npmrc", "package.json", ".claude/commands"} & set(names)
     assert "sandbox/__init__.py" in names
     assert {".env", "package.json", ".claude/commands/"} <= set(res["stubs_removed"])
+
+
+def test_role_work_exec_returns_only_output_and_report(role):
+    """«Работа»: из папки исполнителя ядру уходят только output/ и report.json, не файлы владельца из input/."""
+    res, tar = role("exec1", {"job_id": "T-0001-exec1", "kind": "claude-exec", "task_id": "T-0001", "gen": 1,
+                              "model": "sonnet", "timeout": 60, "work": True},
+                    {"prompt.txt": "сделай".encode(),
+                     "input.tar": tar_of({"input/prais.xlsx": "secret-input", "output/itog.md": "# итог\n"})})
+    assert res["ok"]
+    names = tarfile.open(fileobj=io.BytesIO(tar)).getnames()
+    assert "output/itog.md" in names
+    assert not [n for n in names if n.startswith(("input", "made-by-exec", "sandbox"))]
+
+
+def test_role_render_runs_without_model_or_key(role):
+    res, tar = role("exec1", {"job_id": "T-0001-render1", "kind": "render", "task_id": "T-0001", "gen": 1,
+                              "timeout": 60},
+                    {"input.tar": tar_of({"output/itog.md": "# Итог 116\n", "input/x.bin": "\0"})},
+                    extra_env={"STRONG_OFFICE_PYTHON": sys.executable})
+    assert res["ok"] and tar is None
+    files = {f["name"]: f for f in json.loads(res["result"])["files"]}
+    assert files["output/itog.md"]["text"] == "# Итог 116\n" and files["input/x.bin"]["error"]
+    assert TOKEN not in json.dumps(res) and "usage" not in res      # модель не запускалась
 
 
 def test_role_architect_read_only_tools_and_schema(role):
@@ -757,3 +781,85 @@ def test_privacy_allows_task_words_and_short_quotes():
     assert privacy.problems("заказ для Тестоев", owner, ["Тестоев"], hostname="") == ["личное слово из настройки"]
     assert "личное слово из настройки" in privacy.problems("просил Тестоев", [], ["Тестоев"], hostname="")
     assert privacy.problems("сервер srv-test-host упал", [], [], hostname="srv-test-host")
+
+
+def test_selftest_marker_found_inside_office_files():
+    """strong-selftest marker: метка ищется и открытым текстом, и внутри Excel/Word (zip)."""
+    import zipfile
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_marker")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("xl/sharedStrings.xml", "<t>ZZMARK-test-1234</t>" + "x" * 5000)
+    assert m.blob_has(buf.getvalue(), b"ZZMARK-test-1234")
+    assert m.blob_has(b"plain ZZMARK-test-1234 text", b"ZZMARK-test-1234")
+    assert not m.blob_has(buf.getvalue(), b"ZZMARK-other-9999") and not m.blob_has(b"PK\x03broken", b"ZZMARK")
+
+
+def test_core_does_not_parse_owner_files():
+    """Программы для Excel/Word/PDF стоят и в окружении ядра (их читает CI), но ядро их не импортирует:
+    файлы владельца разбирает office/render.py в слоте исполнителя без модели и сети."""
+    import re
+    for p in sorted((ROOT / "core").glob("*.py")):
+        text = p.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*(import|from)\s+(openpyxl|docx|fpdf|pypdf|lxml|PIL)\b", text, re.M), p.name
+
+
+def test_selftest_marker_pr_texts_retry_and_fail_closed(monkeypatch):
+    """strong-selftest marker: сетевой сбой GitHub повторяется; если тексты PR так и не прочитаны —
+    строка ❌ с причиной, а не ✅ с «текстов 0»."""
+    m = load_script(ROOT / "bin/strong-selftest", "strong_selftest_marker_gh")
+    calls = []
+
+    def flaky(token, method, path, body=None):
+        calls.append(path)
+        if "/pulls?" in path and len(calls) == 1:
+            m.GH_LAST_ERROR = "TimeoutError: The read operation timed out"
+            return 0, {}
+        return 200, ([{"title": "t", "body": "b ZZMARK-x-1"}] if "/pulls?" in path else [])
+    monkeypatch.setattr(m, "gh", flaky)
+    texts, pages, why = m.pr_texts("", pause=0)
+    assert why == "" and pages == 3 and len(texts) == 1 and len(calls) == 4
+
+    monkeypatch.setattr(m, "gh", lambda *a, **k: (setattr(m, "GH_LAST_ERROR", "ConnectionResetError: x") or (0, {})))
+    texts, pages, why = m.pr_texts("", pause=0)
+    assert texts == [] and why == "pulls: ответ 0 (ConnectionResetError: x)"
+    assert m.gh_retry("", "/x", tries=3, pause=0) == (0, {})
+
+    seen = []
+    monkeypatch.setattr(m, "gh", lambda *a, **k: (seen.append(1) or (403, {"message": "no"})))
+    assert m.gh_retry("", "/x", tries=3, pause=0)[0] == 403 and len(seen) == 1   # 4xx не повторяется
+
+    # строка в отчёте: не прочитано → ❌
+    m.rows.clear()
+    monkeypatch.setattr(m, "pr_texts", lambda token, pause=5.0: ([], 0, "pulls: ответ 0 (TimeoutError: t)"))
+    monkeypatch.setattr(m, "sh", lambda *a, **k: types.SimpleNamespace(stdout="", stderr="нет сети", returncode=1))
+    monkeypatch.setattr(m, "CORE_DIR", Path("/nonexistent-core"))
+    monkeypatch.setattr(m, "SECRETS", Path("/nonexistent-secrets"))
+    monkeypatch.setattr(m, "LOG_DIR", Path("/nonexistent-logs"))
+    m.marker_check("ZZMARK-test-1234")
+    r = [x for x in m.rows if "названиях" in x[2]]
+    assert r and r[0][0] is False and "не прочитано" in r[0][3], m.rows
+
+
+def test_work_prompts_do_not_require_strong_report():
+    """У «работы» нет strong-report/<задача>.json (отчёт — report.json, ядро передаёт его отдельно): правило
+    strong-report не даётся там, где вид — work, а «работе» прямо сказано не требовать этот файл (T-0018: GPT
+    вписал strong-report в план и дважды вернул работу)."""
+    from core import prompts
+    card = {"text": "задача: посчитай цены с НДС в прайсе"}
+    files = [{"name": "прайс.xlsx", "size": 1000}]
+    work = {"kind": "work", "goal": "цены с НДС", "steps": [], "files": ["прайс-ндс.xlsx"], "keep_out": []}
+    code = {"kind": "code", "goal": "сводка", "steps": [], "files": [], "keep_out": []}
+    no_req = "не требуй его при проверке"
+    # план: с файлами владельца вид — только work; в раунде правок вид из прошлого плана
+    for text in (prompts.plan_prompt(card, [], "", None, [], files),
+                 prompts.plan_prompt(card, [], "", work, ["правка"]),
+                 prompts.review_prompt(card, work, [], "", None, files),
+                 prompts.work_verdict_prompt(card, work, {"summary": "готово"}, [], 1)):
+        assert prompts.REPORT_RULE not in text
+        assert prompts.WORK_REPORT_RULE in text and "report.json" in text and no_req in text
+    # код — как раньше: правило strong-report на месте; в KIND_RULE сказано, что у work его нет
+    for text in (prompts.plan_prompt(card, [], "", None, []), prompts.review_prompt(card, code, [], ""),
+                 prompts.verdict_prompt(card, code, "diff", None, "ok", 1)):
+        assert prompts.REPORT_RULE in text and "Только для вида code" in text
+    assert prompts.WORK_REPORT_RULE in prompts.KIND_RULE
