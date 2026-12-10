@@ -26,8 +26,6 @@ jobs:
           sys.exit(0 if sqlite3.sqlite_version_info >= (3, 42, 0) else 'SQLite ниже 3.42')"
           git --version && openssl version
       - name: Пакеты (точные версии, проверка хешей)
-        run: |
-          /tmp/venv/bin/pip install --require-hashes --no-deps -r core/requirements.lock
-          /tmp/venv/bin/pip install --require-hashes --no-deps -r office/requirements.lock
+        run: /tmp/venv/bin/pip install --require-hashes --no-deps -r core/requirements.lock
       - name: Тесты песочницы, ядра и хуков
         run: /tmp/venv/bin/python -m pytest -q tests

@@ -792,3 +792,12 @@ def test_selftest_marker_found_inside_office_files():
     assert m.blob_has(buf.getvalue(), b"ZZMARK-test-1234")
     assert m.blob_has(b"plain ZZMARK-test-1234 text", b"ZZMARK-test-1234")
     assert not m.blob_has(buf.getvalue(), b"ZZMARK-other-9999") and not m.blob_has(b"PK\x03broken", b"ZZMARK")
+
+
+def test_core_does_not_parse_owner_files():
+    """Программы для Excel/Word/PDF стоят и в окружении ядра (их читает CI), но ядро их не импортирует:
+    файлы владельца разбирает office/render.py в слоте исполнителя без модели и сети."""
+    import re
+    for p in sorted((ROOT / "core").glob("*.py")):
+        text = p.read_text(encoding="utf-8")
+        assert not re.search(r"^\s*(import|from)\s+(openpyxl|docx|fpdf|pypdf|lxml|PIL)\b", text, re.M), p.name
