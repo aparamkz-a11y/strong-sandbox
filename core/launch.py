@@ -765,7 +765,31 @@ def step_approval(task_id: str, gen: int) -> str:
     return a["decision"] if a else "wait"
 
 
+@DBOS.step()
+def step_mandate(task_id: str, gen: int, kind: str, remarks: list) -> str:
+    """Разрешение без кнопки (мандат владельца или доработка по одобренному плану): «» — нужна кнопка."""
+    from . import projects
+    st = ctx.store
+    src = projects.mandate_source(st, task_id, gen)
+    if not src:
+        return ""
+    card = st.card(task_id)
+    if not st.auto_approve(task_id, gen, card["plan_hash"], src):
+        return "stopped"
+    st.log(task_id, "разрешено без кнопки", gen=gen, source=src, hash=card["plan_hash"][:12])
+    chat = ctx.owner_chat()
+    if chat and not card.get("project"):          # в проекте владельцу пишут только о главном
+        text = card_text(task_id, card, gen, kind, list(remarks)).rsplit("\n", 1)[0]
+        ctx.tg.send(chat, f"{text}\nЗапускаю без кнопки: {src}.")
+    return src
+
+
 def approve(task_id: str, gen: int, kind: str, remarks: list) -> str:
+    m = step_mandate(task_id, gen, kind, remarks)
+    if m == "stopped":
+        return "stopped"
+    if m:
+        return "yes"
     if not step_ask_owner(task_id, gen, kind, remarks):
         return "stopped"
     waited = 0
@@ -1121,7 +1145,12 @@ def step_decide(task_id: str, decision: str, hash_prefix, update_id: int) -> str
 
 
 def decide(task_id: str, decision: str, hash_prefix, update_id: int) -> str:
-    """Вызывается из процесса сообщения владельца (handle_update)."""
+    """Вызывается из процесса сообщения владельца (handle_update). M-… — мандат, P-… — проект."""
+    from . import projects
+    if task_id.startswith("M-"):
+        return projects.step_decide_mandate(int(task_id[2:]), decision, hash_prefix, update_id)
+    if task_id.startswith("P-"):
+        return projects.decide_project(task_id, decision, hash_prefix, update_id)
     r = step_decide(task_id, decision, hash_prefix, update_id)
     if r == "ok":
         DBOS.send(f"task-{task_id}", decision, topic="approval")

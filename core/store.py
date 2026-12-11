@@ -55,6 +55,27 @@ CREATE TABLE IF NOT EXISTS files (
     id INTEGER PRIMARY KEY AUTOINCREMENT, update_id INTEGER NOT NULL, file_id TEXT NOT NULL, name TEXT NOT NULL,
     size INTEGER, path TEXT, sha256 TEXT, error TEXT, task_id TEXT, ts INTEGER NOT NULL,
     UNIQUE (update_id, file_id));
+-- ПРОЕКТНЫЙ РЕЖИМ (только добавлением; старые таблицы не меняются)
+CREATE TABLE IF NOT EXISTS mandates (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, version INTEGER NOT NULL, text TEXT NOT NULL,
+    sha256 TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, approved_at INTEGER,
+    approved_update INTEGER, revoked_at INTEGER, UNIQUE (scope, version));
+CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, goal TEXT NOT NULL, repo TEXT NOT NULL, visibility TEXT NOT NULL,
+    status TEXT NOT NULL, plan TEXT, plan_hash TEXT, mandate_id INTEGER, budget TEXT, stage_no INTEGER NOT NULL
+    DEFAULT 0, source TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS stages (
+    project_id TEXT NOT NULL, no INTEGER NOT NULL, title TEXT NOT NULL, branch TEXT NOT NULL, base_sha TEXT,
+    head_sha TEXT, status TEXT NOT NULL, pr_url TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project_id, no));
+CREATE TABLE IF NOT EXISTS project_tasks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project_id TEXT NOT NULL, stage_no INTEGER NOT NULL, key TEXT NOT NULL,
+    title TEXT NOT NULL, text TEXT NOT NULL, deps TEXT NOT NULL, criteria TEXT NOT NULL, status TEXT NOT NULL,
+    task_id TEXT, attempts INTEGER NOT NULL DEFAULT 0, rewritten INTEGER NOT NULL DEFAULT 0, source TEXT NOT NULL,
+    origin TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE (project_id, key));
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, source TEXT NOT NULL, ref TEXT NOT NULL, text TEXT NOT NULL,
+    verdict TEXT, project_id TEXT, task_ref TEXT, ts INTEGER NOT NULL, UNIQUE (source, ref));
 """
 
 
@@ -628,3 +649,182 @@ class Store:
             for (j,) in rows:
                 c.execute("DELETE FROM leases WHERE job_id=?", (j,))
             return [j for (j,) in rows]
+
+    # ================================================================ ПРОЕКТНЫЙ РЕЖИМ
+    # --- мандаты: общий (scope «general») и мандат проекта (scope «project:P-001») ---
+    def mandate_put(self, scope: str, text: str) -> dict:
+        """Текст мандата — новой версией, если такого текста ещё нет; иначе — существующая версия."""
+        h = hashlib.sha256(text.encode()).hexdigest()
+        with self.tx() as c:
+            row = c.execute("SELECT id FROM mandates WHERE scope=? AND sha256=? ORDER BY version DESC",
+                            (scope, h)).fetchone()
+            if not row:
+                v = (c.execute("SELECT MAX(version) FROM mandates WHERE scope=?", (scope,)).fetchone()[0] or 0) + 1
+                c.execute("INSERT INTO mandates(scope,version,text,sha256,status,created_at) VALUES(?,?,?,?,?,?)",
+                          (scope, v, text, h, "ждёт", int(time.time())))
+                row = c.execute("SELECT id FROM mandates WHERE scope=? AND version=?", (scope, v)).fetchone()
+        return self.mandate(row[0])
+
+    def mandate(self, mid: int) -> dict | None:
+        row = self._x("SELECT id,scope,version,text,sha256,status,approved_at,revoked_at FROM mandates WHERE id=?",
+                      (mid,)).fetchone()
+        keys = ("id", "scope", "version", "text", "sha256", "status", "approved_at", "revoked_at")
+        return dict(zip(keys, row)) if row else None
+
+    def mandate_active(self, scope: str) -> dict | None:
+        row = self._x("SELECT id FROM mandates WHERE scope=? AND status='действует' ORDER BY version DESC",
+                      (scope,)).fetchone()
+        return self.mandate(row[0]) if row else None
+
+    def mandate_approve(self, mid: int, hash_prefix: str | None, update_id: int | None) -> str:
+        """Утверждение кнопкой владельца: ok | no | stale (текст не тот) | already. Прежняя версия того же
+        мандата заменяется («заменён»)."""
+        with self.tx() as c:
+            row = c.execute("SELECT scope, sha256, status FROM mandates WHERE id=?", (mid,)).fetchone()
+            if not row:
+                return "no"
+            scope, h, status = row
+            if hash_prefix and not h.startswith(hash_prefix.lower()):
+                return "stale"
+            if status == "действует":
+                return "already"
+            if status != "ждёт":
+                return "stale"
+            now = int(time.time())
+            c.execute("UPDATE mandates SET status='заменён', revoked_at=? WHERE scope=? AND status='действует'",
+                      (now, scope))
+            c.execute("UPDATE mandates SET status='действует', approved_at=?, approved_update=? WHERE id=?",
+                      (now, update_id, mid))
+            return "ok"
+
+    def mandates_revoke(self) -> list[str]:
+        """«Отозвать мандат»: все действующие мандаты — отозваны; снова кнопка на каждую задачу."""
+        with self.tx() as c:
+            rows = [r[0] for r in c.execute("SELECT scope FROM mandates WHERE status='действует'")]
+            c.execute("UPDATE mandates SET status='отозван', revoked_at=? WHERE status='действует'",
+                      (int(time.time()),))
+            return rows
+
+    def auto_approve(self, task_id: str, gen: int, plan_hash: str, source: str) -> bool:
+        """Разрешение запуска без кнопки (по мандату или доработка по одобренному плану) — та же запись
+        approvals, что и от кнопки: флаг и последняя проверка перед запуском (exec_begin) не меняются."""
+        with self.tx() as c:
+            trow = c.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not trow or trow[0] in FINAL or self._stopped(c):
+                return False
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            if data.get("plan_hash") != plan_hash:
+                return False
+            c.execute("INSERT OR IGNORE INTO approvals(task_id,gen,plan_hash,decision,update_id,ts) "
+                      "VALUES(?,?,?,?,NULL,?)", (task_id, gen, plan_hash, "yes", int(time.time())))
+            data.setdefault("auto_approved", {})[str(gen)] = source
+            c.execute("UPDATE cards SET data=?, updated_at=? WHERE task_id=?",
+                      (json.dumps(data, ensure_ascii=False), int(time.time()), task_id))
+            return True
+
+    # --- проекты, этапы, задачи проекта ---
+    def project_create(self, name: str, goal: str, repo: str, visibility: str, source: str) -> str:
+        with self.tx() as c:
+            n = c.execute("SELECT COUNT(*) FROM projects").fetchone()[0] + 1
+            pid = f"P-{n:03d}"
+            now = int(time.time())
+            c.execute("INSERT INTO projects(id,name,goal,repo,visibility,status,source,created_at,updated_at) "
+                      "VALUES(?,?,?,?,?,?,?,?,?)", (pid, name, goal, repo, visibility, "совет", source, now, now))
+            return pid
+
+    _PCOLS = ("id", "name", "goal", "repo", "visibility", "status", "plan", "plan_hash", "mandate_id", "budget",
+              "stage_no", "source", "created_at", "updated_at")
+
+    def project(self, pid: str) -> dict | None:
+        row = self._x(f"SELECT {','.join(self._PCOLS)} FROM projects WHERE id=?", (pid,)).fetchone()
+        if not row:
+            return None
+        p = dict(zip(self._PCOLS, row))
+        for k in ("plan", "budget"):
+            p[k] = json.loads(p[k]) if p[k] else None
+        return p
+
+    def projects(self, statuses: tuple | None = None) -> list[dict]:
+        ids = [r[0] for r in self._x("SELECT id FROM projects ORDER BY id").fetchall()]
+        out = [self.project(i) for i in ids]
+        return [p for p in out if p and (statuses is None or p["status"] in statuses)]
+
+    def project_update(self, pid: str, **fields) -> None:
+        if not fields:
+            return
+        for k in ("plan", "budget"):
+            if k in fields and not isinstance(fields[k], (str, type(None))):
+                fields[k] = json.dumps(fields[k], ensure_ascii=False)
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._x(f"UPDATE projects SET {cols}, updated_at=? WHERE id=?", (*fields.values(), int(time.time()), pid))
+
+    def stage_put(self, pid: str, no: int, title: str, branch: str, base_sha: str) -> None:
+        now = int(time.time())
+        self._x("INSERT OR IGNORE INTO stages(project_id,no,title,branch,base_sha,head_sha,status,created_at,"
+                "updated_at) VALUES(?,?,?,?,?,?,?,?,?)", (pid, no, title, branch, base_sha, base_sha, "идёт", now, now))
+
+    _SCOLS = ("project_id", "no", "title", "branch", "base_sha", "head_sha", "status", "pr_url")
+
+    def stage(self, pid: str, no: int) -> dict | None:
+        row = self._x(f"SELECT {','.join(self._SCOLS)} FROM stages WHERE project_id=? AND no=?", (pid, no)).fetchone()
+        return dict(zip(self._SCOLS, row)) if row else None
+
+    def stage_update(self, pid: str, no: int, **fields) -> None:
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._x(f"UPDATE stages SET {cols}, updated_at=? WHERE project_id=? AND no=?",
+                (*fields.values(), int(time.time()), pid, no))
+
+    def ptask_add(self, pid: str, stage_no: int, key: str, title: str, text: str, deps: list, criteria: list,
+                  source: str, origin: str, status: str = "ждёт") -> bool:
+        now = int(time.time())
+        r = self._x("INSERT OR IGNORE INTO project_tasks(project_id,stage_no,key,title,text,deps,criteria,status,"
+                    "source,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (pid, stage_no, key, title, text, json.dumps(deps, ensure_ascii=False),
+                     json.dumps(criteria, ensure_ascii=False), status, source, origin, now, now))
+        return r.rowcount == 1
+
+    _TCOLS = ("id", "project_id", "stage_no", "key", "title", "text", "deps", "criteria", "status", "task_id",
+              "attempts", "rewritten", "source", "origin")
+
+    def ptasks(self, pid: str, stage_no: int | None = None) -> list[dict]:
+        q = f"SELECT {','.join(self._TCOLS)} FROM project_tasks WHERE project_id=?"
+        args: tuple = (pid,)
+        if stage_no is not None:
+            q += " AND stage_no=?"
+            args += (stage_no,)
+        out = []
+        for row in self._x(q + " ORDER BY id", args).fetchall():
+            t = dict(zip(self._TCOLS, row))
+            t["deps"], t["criteria"] = json.loads(t["deps"]), json.loads(t["criteria"])
+            out.append(t)
+        return out
+
+    def ptask_by_task(self, task_id: str) -> dict | None:
+        row = self._x("SELECT project_id, key FROM project_tasks WHERE task_id=?", (task_id,)).fetchone()
+        if not row:
+            return None
+        return next((t for t in self.ptasks(row[0]) if t["key"] == row[1]), None)
+
+    def ptask_update(self, pid: str, key: str, **fields) -> None:
+        for k in ("deps", "criteria"):
+            if k in fields:
+                fields[k] = json.dumps(fields[k], ensure_ascii=False)
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._x(f"UPDATE project_tasks SET {cols}, updated_at=? WHERE project_id=? AND key=?",
+                (*fields.values(), int(time.time()), pid, key))
+
+    # --- входящие поручения (единый вход: Telegram сейчас, другие источники — позже) ---
+    def order_add(self, source: str, ref: str, text: str) -> tuple[int, bool]:
+        """(номер, новое ли). Повтор того же поручения из того же источника не создаёт второго."""
+        with self.tx() as c:
+            row = c.execute("SELECT id FROM orders WHERE source=? AND ref=?", (source, ref)).fetchone()
+            if row:
+                return row[0], False
+            c.execute("INSERT INTO orders(source,ref,text,ts) VALUES(?,?,?,?)", (source, ref, text, int(time.time())))
+            return c.execute("SELECT id FROM orders WHERE source=? AND ref=?", (source, ref)).fetchone()[0], True
+
+    def order_update(self, oid: int, **fields) -> None:
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self._x(f"UPDATE orders SET {cols} WHERE id=?", (*fields.values(), oid))
+

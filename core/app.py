@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, gitops, launch, roles, settings as S
+from . import clients, flag, flagkeeper, gitops, launch, projects, roles, settings as S
 from .store import FINAL, Store
 
 log = logging.getLogger("strong")
@@ -102,9 +102,12 @@ def command_word(text: str, commas: bool = True) -> str:
     return word
 
 
-APPROVE_RE = re.compile(r"^/(да|yes)(?:@\w+)?\s+(T-\d{4})(?:\s+([0-9a-f]{8,64}))?$", re.I)
-DECLINE_RE = re.compile(r"^/(нет|no)(?:@\w+)?\s+(T-\d{4})(?:\s+([0-9a-f]{8,64}))?$", re.I)
-CALLBACK_RE = re.compile(r"^(da|net):(T-\d{4}):([0-9a-f]{8})$")
+# T-0001 — задача, M-001 — мандат, P-001 — проект (карточка проекта и есть его мандат)
+APPROVE_RE = re.compile(r"^/(да|yes)(?:@\w+)?\s+(T-\d{4}|M-\d{3}|P-\d{3})(?:\s+([0-9a-f]{8,64}))?$", re.I)
+DECLINE_RE = re.compile(r"^/(нет|no)(?:@\w+)?\s+(T-\d{4}|M-\d{3}|P-\d{3})(?:\s+([0-9a-f]{8,64}))?$", re.I)
+CALLBACK_RE = re.compile(r"^(da|net):(T-\d{4}|M-\d{3}|P-\d{3}):([0-9a-f]{8})$")
+MANDATE_WORDS = {"мандат", "/мандат", "/mandate"}
+REVOKE_WORDS = {"отозвать мандат", "/отозвать_мандат", "/revoke"}
 
 
 def callback_text(data: str) -> str:
@@ -131,6 +134,11 @@ def route(text: str) -> tuple[str, str]:
         return "status", ""
     if low.startswith("/pair"):
         return "pair", t[5:].strip()
+    plain = " ".join(low.strip(" .!").split())
+    if S.LAUNCH and plain in MANDATE_WORDS:
+        return "mandate", ""
+    if S.LAUNCH and plain in REVOKE_WORDS:
+        return "revoke", ""
     if S.LAUNCH:
         for kind, rx in (("approve", APPROVE_RE), ("decline", DECLINE_RE)):
             m = rx.match(" ".join(t.split()))
@@ -570,6 +578,14 @@ def handle_update(update_id: int) -> str:
     if kind == "status":
         step_send(chat_id, step_status_text())
         return "status"
+    if kind == "mandate":
+        reply = projects.step_show_mandate()
+        if reply:
+            step_send(chat_id, reply)
+        return "mandate"
+    if kind == "revoke":
+        step_send(chat_id, projects.step_revoke_mandates())
+        return "revoke"
     if kind == "pair":
         step_drop_pair_code()
         step_send(chat_id, "Связь уже установлена.")
