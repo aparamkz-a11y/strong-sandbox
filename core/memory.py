@@ -64,8 +64,10 @@ def _dir(sub: str) -> Path:
     return d
 
 
-def _write(path: Path, text: str) -> bool:
-    bad = secret_problems(text)
+def _write(path: Path, text: str, check: str | None = None) -> bool:
+    """check — что проверять на ключи и карты (по умолчанию весь текст). Служебные поля, которые пишет само
+    ядро (метка времени в имени файла, отпечаток), не проверяются: «20261211-125314» похоже на номер карты."""
+    bad = secret_problems(text if check is None else check)
     if bad:
         _event("memory_refused", file=path.name, why=bad[:3])
         return False
@@ -204,7 +206,7 @@ def save_documents(files: list[dict], note: str) -> list[str]:
         stamp = datetime.now(ASTANA).strftime("%Y%m%d-%H%M%S")
         name = f"{stamp}-{f['name']}"
         data = src.read_bytes()
-        if len(data) <= 5_000_000 and secret_problems(data.decode("utf-8", errors="ignore")):
+        if len(data) <= 5_000_000 and secret_problems(f["name"] + "\n" + data.decode("utf-8", errors="ignore")):
             _event("memory_refused", file=f["name"], why="ключ, пароль или номер карты в документе")
             continue
         (d / name).write_bytes(data)
@@ -212,7 +214,7 @@ def save_documents(files: list[dict], note: str) -> list[str]:
         md = "\n".join(["---", "type: document", f"file: {name}", f"date: {_today()}", "source: владелец (Telegram)",
                         f"sha256: {f.get('sha256') or ''}", "tags: [strong, inbox]", "---",
                         f"# {f['name']}", "", f"Файл: [[inbox/{name}]]", "", note.strip() or "Без подписи."]) + "\n"
-        if _write(d / f"{name}.md", md):
+        if _write(d / f"{name}.md", md, check=f["name"] + "\n" + note):
             saved.append(f"inbox/{name}.md")
         else:
             (d / name).unlink(missing_ok=True)

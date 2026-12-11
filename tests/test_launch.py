@@ -30,6 +30,20 @@ from core import flag, prompts  # noqa: E402
 
 OWNER, STRANGER = 111, 999
 REPO = "owner/sandbox"
+
+
+def _load_role():
+    import importlib.machinery
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "bin" / "strong-role"
+    loader = importlib.machinery.SourceFileLoader("strong_role_for_tests", str(path))
+    spec = importlib.util.spec_from_loader("strong_role_for_tests", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ROLE = _load_role()                 # правила задания настоящей роли — для поддельного запуска ролей
 BOT_TOKEN = "1234567890:AAH" + "t" * 32
 OWNER_PHONE = "+7 701 555 44 33"
 
@@ -363,6 +377,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(201, {"html_url": url})
         if u.path == "/runner/start":
             slot, job = data["slot"], data["job"]
+            # те же проверки задания, что у настоящей роли (bin/strong-role): иначе роль молча завершится
+            assert ROLE.JOB_ID_RE.fullmatch(job["job_id"]), f"роль отклонит job_id {job['job_id']}"
+            assert job["kind"] in ROLE.KINDS[slot], f"роль {slot} не выполняет {job['kind']}"
+            assert not job.get("task_id") or ROLE.TASK_RE.fullmatch(str(job["task_id"])), \
+                f"роль отклонит номер {job.get('task_id')}"
             files = {k: base64.b64decode(v) for k, v in data["files"].items()}
             rec = {"slot": slot, "job": job, "files": files, "done": False}
             with W.lock:

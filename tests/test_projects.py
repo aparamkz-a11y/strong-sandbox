@@ -486,3 +486,22 @@ def test_stop_before_stage_branch_is_created(tmp_path, monkeypatch):
     assert open_(w.pid, 2) == {"ok": False, "stopped": True} and made == [] and not w.st.stage(w.pid, 2)
     w.flags["stopped"] = False
     assert open_(w.pid, 2) == {"ok": True} and made == ["stage/p-001-2"]
+
+
+def test_memory_document_card_timestamp_is_not_a_card_number(tmp_path, monkeypatch):
+    """Метка времени в имени файла памяти («20261211-125301», 14 цифр) не считается номером карты."""
+    from core import memory
+    monkeypatch.setattr(memory, "KNOW", tmp_path / "knowledge")
+    src = tmp_path / "a.md"
+    src.write_text("Решили: склад на Абая, 2 смены.")
+
+    class Fixed:                      # метка времени, которая проходит проверку Луна
+        @staticmethod
+        def now(tz=None):
+            from datetime import datetime
+            return datetime(2026, 12, 11, 12, 53, 1, tzinfo=tz)
+    assert memory.secret_problems("20261211-125301")             # само по себе похоже на карту
+    monkeypatch.setattr(memory, "datetime", Fixed)
+    monkeypatch.setattr(memory, "_today", lambda: "2026-12-11")
+    saved = memory.save_documents([{"path": str(src), "name": "a.md", "sha256": "0" * 64}], "в память: встреча")
+    assert saved == ["inbox/20261211-125301-a.md.md"]
