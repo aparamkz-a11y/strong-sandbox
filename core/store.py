@@ -717,6 +717,26 @@ class Store:
                       (int(time.time()),))
             return rows
 
+    def mark_flow_v2(self) -> int:
+        """Номер первой задачи с ходом ПРОЕКТНОГО РЕЖИМА (сверка с проектами, мандат, пересчёт формул).
+        Записывается один раз, при первом запуске новой версии ядра: задачи, которые уже шли, продолжают
+        прежним порядком шагов (их процессы восстанавливаются по записанным шагам)."""
+        with self.tx() as c:
+            row = c.execute("SELECT value FROM kv WHERE key='flow_v2_from'").fetchone()
+            if row:
+                return int(row[0])
+            seq = c.execute("SELECT value FROM kv WHERE key='task_seq'").fetchone()
+            first = (int(seq[0]) if seq else 0) + 1
+            c.execute("INSERT INTO kv(key,value) VALUES('flow_v2_from',?)", (str(first),))
+            return first
+
+    def flow_v2(self, task_id: str) -> bool:
+        first = self.get("flow_v2_from")
+        try:
+            return first is None or int(task_id.split("-", 1)[1]) >= int(first)
+        except (ValueError, IndexError):
+            return True
+
     def auto_approve(self, task_id: str, gen: int, plan_hash: str, source: str) -> bool:
         """Разрешение запуска без кнопки (по мандату или доработка по одобренному плану) — та же запись
         approvals, что и от кнопки: флаг и последняя проверка перед запуском (exec_begin) не меняются."""

@@ -1110,6 +1110,7 @@ def main() -> None:
         gitops.install_git_auth(S.GITHUB_TOKEN, S.GIT_REMOTE)
         bind_launch()
         store.release_dead_leases()
+        store.mark_flow_v2()
     config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}"}
     DBOS(config=config)
     install_redaction()

@@ -136,6 +136,7 @@ def test_project_one_approval_parallel_tasks_stage_branch_and_next_stage(env):
     одно сообщение «этап 1 готов» → этап 2 стартует сам от ветки этапа 1. В main ядро не пишет."""
     main_before = git_out(env, "rev-parse", "main").strip()
     start_project(env)
+    L.W.exec_delay = 5          # исполнители этапа 1 работают долго — видно, что одновременно
     done1 = L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=240)["text"]
     assert "PR этапа → main" in done1 and "STRONG MERGE" in done1
     L.W.wait_sent("начинаю этап 2", timeout=60)
@@ -257,8 +258,8 @@ def test_project_push_refused_when_repo_visibility_differs_from_mandate(env):
     """3.5 / 5.6: перед отправкой вид хранилища по API сверяется с мандатом проекта — не совпал: отказ и блокер."""
     L.W.private = True                                      # мандат: открытое, API говорит: закрытое
     start_project(env)
-    msg = L.W.wait_sent("блокер", timeout=200)["text"]
-    assert "отправка запрещена" in msg
+    msg = L.W.wait_sent("отправка запрещена", timeout=200)["text"]
+    assert "блокер" in msg
     assert not any(h.startswith("claude/strong-launch-") for h in L.W.prs)
 
 
@@ -362,3 +363,14 @@ def test_project_fires_ceiling_inside_global(tmp_path):
     assert st.exec_begin(ids[0], 1, 50) == "ok"
     assert st.exec_begin(ids[1], 1, 50) == "limit"
     assert st.used(f"p:{pid}:fires") == 1 and st.used("fires") == 1
+
+
+def test_tasks_started_before_update_keep_old_step_order(tmp_path):
+    """Совместимость: задачи, созданные до первой загрузки новой версии ядра, идут прежним порядком шагов
+    (без сверки с проектами, мандата и пересчёта) — их процессы DBOS восстанавливаются по записанным шагам."""
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    old, _ = st.create_task_limited("старая", 50)
+    assert st.mark_flow_v2() == 2 and st.mark_flow_v2() == 2      # один раз
+    new, _ = st.create_task_limited("новая", 50)
+    assert not st.flow_v2(old) and st.flow_v2(new)

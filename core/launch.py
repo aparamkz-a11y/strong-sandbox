@@ -326,7 +326,7 @@ def render_work(task_id: str, gen: int) -> dict:
         data = {}
     files = data.get("files") if isinstance(data.get("files"), list) else []
     recalc = data.get("recalc") if isinstance(data.get("recalc"), dict) else {}
-    if recalc:
+    if recalc and ctx.store.flow_v2(task_id):
         step_take_recalc(task_id, f"{task_id}-render{gen}", recalc)
     return {"status": "ok", "files": files}
 
@@ -819,7 +819,7 @@ def step_mandate(task_id: str, gen: int, kind: str, remarks: list) -> str:
 
 
 def approve(task_id: str, gen: int, kind: str, remarks: list) -> str:
-    m = step_mandate(task_id, gen, kind, remarks)
+    m = step_mandate(task_id, gen, kind, remarks) if ctx.store.flow_v2(task_id) else None
     if m == "stopped":
         return "stopped"
     if m:
@@ -1079,9 +1079,10 @@ def review(task_id: str, gen: int, ci: str) -> dict | str:
 @DBOS.workflow()
 def launch_flow(task_id: str) -> str:
     step_init_card(task_id)
-    tr = projects.triage(task_id)              # единый реестр: дубль / противоречие / задача проекта
-    if tr != "continue":
-        return tr
+    if ctx.store.flow_v2(task_id):             # задачи, шедшие до обновления, — прежним порядком шагов
+        tr = projects.triage(task_id)          # единый реестр: дубль / противоречие / задача проекта
+        if tr != "continue":
+            return tr
     c = council(task_id)
     if c != "agreed":
         return c
