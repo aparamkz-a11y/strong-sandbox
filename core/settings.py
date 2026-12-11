@@ -134,6 +134,7 @@ def read_secret_file(path: Path) -> str:
 
 # ---------------------------------------------------------------- ПРОЕКТНЫЙ РЕЖИМ
 PROJECT_SLOTS = _int("STRONG_PROJECT_SLOTS", 3)                    # задач проекта одновременно (слоты исполнителей)
+DAILY = os.environ.get("STRONG_DAILY", "1") != "0"     # сводка в 09:00 и копия знаний (в тестах выключено)
 PROJECT_MAX_TASKS_PER_DAY = _int("STRONG_PROJECT_MAX_TASKS_PER_DAY", 15)   # внутри общих потолков
 PROJECT_MAX_FIRES_PER_DAY = _int("STRONG_PROJECT_MAX_FIRES_PER_DAY", 40)
 PROJECT_MAX_ARCH_PER_DAY = _int("STRONG_PROJECT_MAX_ARCH_PER_DAY", 150)

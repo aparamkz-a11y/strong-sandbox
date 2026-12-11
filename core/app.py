@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, gitops, launch, projects, roles, settings as S
+from . import clients, flag, flagkeeper, gitops, launch, memory, projects, roles, settings as S
 from .store import FINAL, Store
 
 log = logging.getLogger("strong")
@@ -560,6 +560,11 @@ def handle_update(update_id: int) -> str:
         if got["got"]:
             lines.append("Файл получен: " + ", ".join(got["got"]) + ".")
         lines += [f"Файл {n} не принят: {why}." for n, why in got["failed"]]
+        if text and memory.SAVE_RE.match(text):        # «в память»: документ — в память, задача не ставится
+            saved = step_memory_save(update_id, memory.SAVE_RE.match(text).group(1))
+            step_send(chat_id, ("Сохранил в память: " + ", ".join(saved)) if saved else
+                      "Не сохранил: в документе похоже на ключ, пароль или номер карты — такое в память не пишу.")
+            return "memory"
         if not text:
             lines.append("Напишите, что с ним сделать, — я поставлю задачу, результат пришлю файлом.")
             step_send(chat_id, " ".join(lines))
@@ -633,6 +638,13 @@ def handle_update(update_id: int) -> str:
             step_send(chat_id, projects.step_go_project(pc[1]))
             projects.wake(pc[1])
             return "project_go"
+        q = memory.ASK_RE.match(text)
+        if q:
+            step_send(chat_id, step_memory_answer(q.group(1)))
+            return "memory_answer"
+        if command_word(text) in ("сводка", "/сводка", "/summary"):
+            step_send(chat_id, projects.step_summary() or "Идущих проектов нет — сводки нет.")
+            return "summary"
         m = projects.LIMIT_RE.match(text)
         if m:
             step_send(chat_id, projects.step_limit_report(int(m.group(1))))
@@ -651,6 +663,19 @@ def handle_update(update_id: int) -> str:
                        + (f" Модель вернётся примерно в {when} по Астане." if when else "")
                        + " Работают команды: «статус», «стоп», «продолжить», «задача: …».")
     return "fallback"
+
+
+@DBOS.step()
+def step_memory_save(update_id: int, note: str) -> list[str]:
+    files = [f for f in store.update_files(update_id) if f.get("path") and not f.get("error")]
+    saved = memory.save_documents(files, note)
+    event("memory_saved", files=len(saved))
+    return saved
+
+
+@DBOS.step()
+def step_memory_answer(query: str) -> str:
+    return memory.answer(query)
 
 
 @DBOS.step()
@@ -978,6 +1003,10 @@ class CoreAPI(BaseHTTPRequestHandler):
             return self._reply(401, {"error": "нет доступа"})
         if self.path == "/status":
             return self._reply(200, {"text": step_status_text()})
+        if self.path.startswith("/memory?"):        # поиск по памяти (только чтение, ответ — со ссылкой на файл)
+            from urllib.parse import parse_qs, urlparse
+            q = (parse_qs(urlparse(self.path).query).get("q") or [""])[0][:200]
+            return self._reply(200, {"text": memory.answer(q)})
         self._reply(404, {"error": "нет такого инструмента"})
 
     def do_POST(self):
@@ -1088,6 +1117,8 @@ def main() -> None:
     install_redaction()
     stop_event = threading.Event()
     threading.Thread(target=flag_loop, args=(stop_event,), daemon=True).start()
+    if S.LAUNCH and S.DAILY:     # сводка владельцу в 09:00 по Астане и копия знаний раз в сутки
+        threading.Thread(target=projects.daily_loop, args=(stop_event,), daemon=True, name="strong-daily").start()
     server = ThreadingHTTPServer(("127.0.0.1", S.CORE_HTTP_PORT), CoreAPI)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("ядро запущено")

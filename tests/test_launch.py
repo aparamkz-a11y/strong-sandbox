@@ -440,7 +440,7 @@ def env(tmp_path):
              STRONG_CORE_PORT=str(free_port()), STRONG_POLL_SEC="1", STRONG_TG_LONGPOLL_SEC="1",
              STRONG_RUNNER=f"{base}/runner", STRONG_ROLE_POLL_SEC="1", STRONG_LOCAL_FLAG=str(local_flag),
              STRONG_LIMIT_WAIT_SEC="2", STRONG_PRIVATE_WORDS="Тестоев", STRONG_JOBS_DIR=str(tmp_path / "jobs"),
-             STRONG_OUT_DIR=str(tmp_path / "out"))
+             STRONG_OUT_DIR=str(tmp_path / "out"), STRONG_DAILY="0")
     for k in ("STRONG_EXECUTOR_URL", "STRONG_EXECUTOR_TOKEN", "CREDENTIALS_DIRECTORY"):
         e.pop(k, None)
     procs = []

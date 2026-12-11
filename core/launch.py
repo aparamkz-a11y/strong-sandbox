@@ -1079,6 +1079,9 @@ def review(task_id: str, gen: int, ci: str) -> dict | str:
 @DBOS.workflow()
 def launch_flow(task_id: str) -> str:
     step_init_card(task_id)
+    tr = projects.triage(task_id)              # единый реестр: дубль / противоречие / задача проекта
+    if tr != "continue":
+        return tr
     c = council(task_id)
     if c != "agreed":
         return c

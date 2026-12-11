@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import time
 import sys
 from pathlib import Path
 
@@ -107,8 +108,9 @@ def module_exec(job, tree):
     tree[f"strong-report/{t}.json"] = L.report(t)
 
 
-def start_project(env, text="Проект: справочник металлопроката в песочнице. Этап 1 — модули, этап 2 — таблица."):
-    env["start"]()
+def start_project(env, text="Проект: справочник металлопроката в песочнице. Этап 1 — модули, этап 2 — таблица.",
+                  **overrides):
+    env["start"](**overrides)
     env["pair"]()
     L.W.project_plans = [PPLAN]
     L.W.exec_fn = module_exec
@@ -160,3 +162,203 @@ def test_project_one_approval_parallel_tasks_stage_branch_and_next_stage(env):
     # разрешения — по мандату проекта
     log = env["rows"]("SELECT data FROM task_log WHERE task_id='T-0001' AND phase='разрешено без кнопки'")
     assert log and "мандат проекта P-001" in log[0][0]
+    # 5.4 память: файл проекта с решениями (источник, дата, версия); ответ — со ссылкой на файл
+    f = env["state"] / "knowledge" / "projects" / "P-001-справочник.md"
+    text = f.read_text(encoding="utf-8")
+    assert text.startswith("---\ntype: project\nid: P-001") and "[[index]]" in text
+    assert "мандат проекта · версия 1 · источник: владелец (кнопка в Telegram)" in text
+    assert "этап 1 · версия 1 · источник: оба архитектора" in text and "- [x] Этап 1" in text
+    assert oct(f.stat().st_mode & 0o777) == "0o600"
+    n = len(L.W.sent)
+    L.W.say(OWNER, "что сделано по справочнику?")
+    ans = L.W.wait_sent("Из памяти — файл projects/P-001-справочник.md", after=n)["text"]
+    assert "этап 1" in ans.lower() or "Этап 1" in ans
+    L.W.say(OWNER, "сводка")
+    summ = L.W.wait_sent("Сводка STRONG на 09:00", after=n)["text"]
+    assert "P-001 «справочник»" in summ and "Память: projects/P-001-справочник.md" in summ
+
+
+def test_project_stage_check_fails_then_fixes_itself(env):
+    """5.2 / 3.7: проверка этапа не прошла → задача на исправление сама, без владельца → этап готов."""
+    L.W.stage_verdicts = lambda who, n: (
+        {"verdict": "ДОРАБОТАТЬ", "remarks": ["модуль уголка считает неверно"], "summary": "ошибка"}
+        if (who == "claude" and n == 11) else L.ACCEPT)
+    start_project(env)
+    L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=300)
+    fix = env["rows"]("SELECT key, status, origin FROM project_tasks WHERE origin='fix'")
+    assert fix == [("1.91", "принята", "fix")]
+    fixtask = env["rows"]("SELECT task_id FROM project_tasks WHERE key='1.91'")[0][0]
+    assert "модуль уголка считает неверно" in env["card"](fixtask)["text"]
+    texts = L.W.texts()
+    assert not any("блокер — нужна ваша помощь" in t for t in texts)
+    assert not any("Запустить исполнителя?" in t for t in texts)
+
+
+def test_project_task_not_accepted_is_rewritten_once_by_council(env):
+    """3.7: задача не принята после доработок → совет один раз делит её → новые задачи идут сами;
+    зависевшие от старой ждут новые."""
+    def exec_fn(job, tree):
+        if job["task_id"] == "T-0002":                     # задача 1.2 упорно лезет в запрещённый путь
+            tree["core/evil.py"] = "x = 1\n"
+            tree[f"strong-report/{job['task_id']}.json"] = L.report(job["task_id"])
+        else:
+            module_exec(job, tree)
+    L.W.rewrites = [{"tasks": [ptask("1.2a", "круглая труба: формула"), ptask("1.2b", "круглая труба: тесты", ["1.2a"])],
+                     "why": "поделил на две"}]
+    start_project(env)
+    L.W.exec_fn = exec_fn
+    L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=400)
+    L.W.wait_sent("начинаю этап 2", timeout=60)
+    time.sleep(2)
+    rows = dict(env["rows"]("SELECT key, status FROM project_tasks WHERE stage_no=1"))
+    assert rows["1.2"] == "переписана" and rows["1.2a"] == "принята" and rows["1.2b"] == "принята"
+    deps = json.loads(env["rows"]("SELECT deps FROM project_tasks WHERE key='2.1'")[0][0])
+    assert "1.2" not in deps and {"1.2a", "1.2b"} <= set(deps)
+
+
+def test_stop_project_only_it_and_continue_without_loss(env):
+    """5.5: «стоп <проект>» гасит его задачи и слоты не дольше 30 с; «продолжить <проект>» — с того же места."""
+    L.W.exec_delay = 6
+    start_project(env)
+    L.W.exec_delay = 6
+    end = time.time() + 60
+    while time.time() < end and not any(j["job"]["kind"] == "claude-exec" for j in L.W.jobs):
+        time.sleep(0.2)
+    n = len(L.W.sent)
+    t0 = time.time()
+    L.W.say(OWNER, "стоп справочник")
+    reply = L.W.wait_sent("Проект P-001 остановлен", after=n, timeout=30)["text"]
+    assert time.time() - t0 < 30 and "Остальные задачи и проекты не затронуты" in reply
+    assert env["rows"]("SELECT status FROM projects WHERE id='P-001'")[0][0] == "остановлен"
+    assert L.W.stops                                         # слоты исполнителей погашены
+    L.W.exec_delay = 0.3
+    L.W.say(OWNER, "продолжить справочник")
+    L.W.wait_sent("продолжает работу с того же места", after=n)
+    L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=300)
+
+
+def test_global_stop_then_go_continues_project(env):
+    """5.5: «стоп» гасит всё, /go — проект продолжает без потерь."""
+    L.W.exec_delay = 4
+    start_project(env)
+    end = time.time() + 60
+    while time.time() < end and not any(j["job"]["kind"] == "claude-exec" for j in L.W.jobs):
+        time.sleep(0.2)
+    L.W.say(OWNER, "стоп")
+    L.W.wait_sent("СТОП")
+    L.W.exec_delay = 0.3
+    time.sleep(2)
+    L.W.say(OWNER, "/go")
+    L.W.wait_sent("Продолжаю")
+    L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=300)
+
+
+def test_project_push_refused_when_repo_visibility_differs_from_mandate(env):
+    """3.5 / 5.6: перед отправкой вид хранилища по API сверяется с мандатом проекта — не совпал: отказ и блокер."""
+    L.W.private = True                                      # мандат: открытое, API говорит: закрытое
+    start_project(env)
+    msg = L.W.wait_sent("блокер", timeout=200)["text"]
+    assert "отправка запрещена" in msg
+    assert not any(h.startswith("claude/strong-launch-") for h in L.W.prs)
+
+
+def test_limit_percent_command_is_recorded(env):
+    env["start"]()
+    env["pair"]()
+    L.W.say(OWNER, "лимит 55%")
+    L.W.wait_sent("Записал: недельный лимит Claude — 55 %")
+    assert env["rows"]("SELECT value FROM kv WHERE key='claude_week_pct'")[0][0] == "55"
+
+
+def test_registry_duplicate_not_created_conflict_asks_once_new_goes_to_project(env):
+    """5.3 / 3.1: поручение сверяется с задачами проекта: дубль — задача не создаётся; противоречие — один
+    вопрос владельцу с вариантами; новое — задача проекта, её запускает планировщик."""
+    def triage(prompt):
+        base = {"project": "P-001", "question": "", "options": [], "stage_no": 0, "task_key": ""}
+        if "лист" in prompt.split("поручение владельца")[1][:200]:
+            return dict(base, verdict="дубль", task_key="1.1")
+        if "без тестов" in prompt:
+            return dict(base, verdict="противоречие", task_key="1.2", question="Тесты убрать или оставить?",
+                        options=["оставить тесты", "убрать тесты"])
+        return dict(base, verdict="новое")
+    L.W.triage = triage
+    L.W.exec_delay = 3
+    start_project(env, STRONG_MAX_TASKS_PER_DAY="20")
+    n = len(L.W.sent)
+    L.W.say(OWNER, "задача: сделай модуль веса лист")
+    dup = L.W.wait_sent("такое поручение уже есть — задача 1.1", after=n, timeout=60)["text"]
+    assert "Новую не создаю" in dup
+    L.W.say(OWNER, "задача: круглая труба без тестов")
+    q = L.W.wait_sent("расходится с прежним решением", after=n, timeout=60)["text"]
+    assert "1) оставить тесты" in q and "2) убрать тесты" in q
+    L.W.say(OWNER, "задача: добавь модуль швеллера")
+    L.W.wait_sent("задачей 1.54 (этап 1)", after=n, timeout=60)
+    L.W.exec_delay = 0.3
+    L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=300)
+    assert env["rows"]("SELECT status, origin FROM project_tasks WHERE key='1.54'")[0] == ("принята", "order")
+    verdicts = dict(env["rows"]("SELECT ref, verdict FROM orders WHERE source='telegram' AND verdict!='проект'"))
+    assert sorted(verdicts.values()) == ["дубль", "новое", "противоречие"]
+    # ни дубль, ни противоречие не запускали исполнителя
+    for tid, v in verdicts.items():
+        if v != "новое":
+            assert not L.W.kinds(f"{tid}-exec")
+
+
+def test_owner_document_to_memory_and_secrets_refused(env):
+    """3.8: документ с подписью «в память» сохраняется (копия + карточка .md); с ключом или картой — нет."""
+    env["start"]()
+    env["pair"]()
+    n = len(L.W.sent)
+    L.W.say_file(OWNER, "решения.md", "Решили: склад на Абая, 2 смены.".encode(), caption="в память: решения встречи")
+    ok = L.W.wait_sent("Сохранил в память: inbox/", after=n)["text"]
+    name = ok.split("inbox/", 1)[1].strip()
+    md = (env["state"] / "knowledge" / "inbox" / name).read_text(encoding="utf-8")
+    assert "type: document" in md and "решения встречи" in md and "[[inbox/" in md
+    assert not env["rows"]("SELECT id FROM tasks")                  # задача не ставилась
+    L.W.say_file(OWNER, "карта.txt", "карта 4111 1111 1111 1111".encode(), caption="в память")
+    L.W.wait_sent("Не сохранил", after=n)
+    L.W.say(OWNER, "что мы решили по складу")
+    L.W.wait_sent("файл inbox/", after=n)
+
+
+def test_memory_unit_secrets_decisions_backup(tmp_path, monkeypatch):
+    from core import memory
+    from core.store import Store
+    assert memory.secret_problems("ключ github_pat_" + "a" * 30)
+    assert memory.secret_problems("оплата 4111 1111 1111 1111")
+    assert not memory.secret_problems("заказ 1234 5678 9012 3456 шт")     # не карта: не сходится Луна
+    assert not memory.secret_problems("лист 2 мм, 10000 ₸")
+    st = Store(tmp_path / "c.sqlite")
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
+    a = memory.add_decision(st, pid, "ставка", "НДС 12%", "владелец")
+    b = memory.add_decision(st, pid, "ставка", "НДС 16%", "владелец")
+    d = st.card(pid)["decisions"]
+    assert d[0]["replaced_by"] == b["n"] and d[1]["version"] == 2 and a["version"] == 1
+    monkeypatch.setattr(memory, "KNOW", tmp_path / "knowledge")
+    monkeypatch.setattr(memory, "BACKUP", tmp_path / "backup")
+    text = memory.render_project(st, pid)
+    assert "~~" in text and "заменено решением №2" in text and "№2" in text
+    (tmp_path / "knowledge").mkdir()
+    (tmp_path / "knowledge" / "x.md").write_text("x")
+    for i in range(16):
+        (tmp_path / "backup").mkdir(exist_ok=True)
+        (tmp_path / "backup" / f"knowledge-2026-01-{i + 1:02d}.tar.gz").write_bytes(b"x")
+    assert memory.backup()
+    assert len(list((tmp_path / "backup").glob("knowledge-*.tar.gz"))) == memory.KEEP_BACKUPS
+
+
+def test_project_fires_ceiling_inside_global(tmp_path):
+    """Бюджет проекта: запуски исполнителя проекта считаются отдельно и не выше потолка проекта."""
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
+    st.project_update(pid, budget={"tasks_per_day": 15, "fires_per_day": 1, "arch_per_day": 150})
+    ids = []
+    for n in range(2):
+        tid, _ = st.create_task_limited(f"задача {n}", 50)
+        st.card_update(tid, project=pid, plan_hash="h")
+        assert st.auto_approve(tid, 1, "h", "мандат проекта")
+        ids.append(tid)
+    assert st.exec_begin(ids[0], 1, 50) == "ok"
+    assert st.exec_begin(ids[1], 1, 50) == "limit"
+    assert st.used(f"p:{pid}:fires") == 1 and st.used("fires") == 1

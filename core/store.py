@@ -18,7 +18,9 @@ ASTANA = timezone(timedelta(hours=5))
 FINAL = ("сдана на проверку", "остановлена", "отказ запуска", "нет результата", "нет заявки",
          "нужна проверка", "лимит",
          # ЗАПУСК-1
-         "сдана", "не сдано", "расхождение", "отменена", "ошибка", "истекло")
+         "сдана", "не сдано", "расхождение", "отменена", "ошибка", "истекло",
+         # ПРОЕКТНЫЙ РЕЖИМ: поручение сверено с задачами проектов
+         "дубль", "вопрос владельцу", "в проекте")
 _lock = threading.Lock()
 
 SCHEMA = """
@@ -586,8 +588,18 @@ class Store:
                           (gen, int(time.time()), task_id))
                 self._bump_rev(c)
                 return "replay"      # запуск уже был записан (ядро перезапустилось) — лимит не тратим
+            pid = data.get("project")
+            if pid:                  # задача проекта: сначала суточный потолок запусков проекта (внутри общего)
+                prow = c.execute("SELECT budget FROM projects WHERE id=?", (pid,)).fetchone()
+                plimit = int((json.loads(prow[0] or "{}") if prow else {}).get("fires_per_day") or 0)
+                used = c.execute("SELECT value FROM counters WHERE day=? AND name=?",
+                                 (today(), f"p:{pid}:fires")).fetchone()
+                if plimit and (used[0] if used else 0) >= plimit:
+                    return "limit"
             if not self._take(c, "fires", fire_limit):
                 return "limit"
+            if pid:
+                self._take(c, f"p:{pid}:fires", 10 ** 9)
             c.execute("INSERT INTO fire_log(task_id,gen,state,kind,detail,ts) VALUES(?,?,'done','ok','локальный исполнитель',?)",
                       (task_id, gen, int(time.time())))
             c.execute("UPDATE tasks SET gen=?, status='исполнение', updated_at=? WHERE id=?",

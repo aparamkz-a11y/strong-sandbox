@@ -166,6 +166,7 @@ def step_new_project(text: str, source: str, ref: str) -> dict:
     st.order_update(oid, verdict="проект", project_id=pid)
     st.card_update(pid, text=order, created=int(time.time()))
     st.log(pid, "проект создан", source=source)
+    remember(st, pid, "поручение владельца", order[:600], f"владелец ({source})")
     ctx().event("project_created", project=pid, source=source)
     return {"ok": True, "project_id": pid, "repeat": False}
 
@@ -250,6 +251,9 @@ def step_fix_project_plan(pid: str, plan: dict) -> dict:
               "arch_per_day": S.PROJECT_MAX_ARCH_PER_DAY, "claude_share": S.PROJECT_CLAUDE_SHARE}
     st.project_update(pid, plan=plan, plan_hash=h, name=plan["name"], goal=plan["goal"], budget=budget)
     st.log(pid, "план проекта утверждён советом", hash=h[:12], stages=len(stages), tasks=len(keys))
+    remember(st, pid, "план проекта", f"{len(stages)} этапа(ов), {len(keys)} задач: "
+             + "; ".join(f"этап {x['no']} — {x['title'][:60]}" for x in stages) + f". Отпечаток {h[:12]}.",
+             "совет (GPT пишет, Claude согласует)")
     return {"ok": True, "hash": h}
 
 
@@ -335,6 +339,11 @@ def step_decide_project(pid: str, decision: str, hash_prefix, update_id: int) ->
         return "Эта кнопка от старой версии плана проекта."
     st.project_update(pid, status="идёт")
     st.log(pid, "решение владельца", decision="yes", mandate=m["id"])
+    if st.get("claude_week_pct") is not None:
+        st.set(f"claude_pct_start:{pid}", st.get("claude_week_pct"))
+    st.set(f"claude_week_base:{pid}", st.get(f"claude_tokens:{pid}") or 0)
+    remember(st, pid, "мандат проекта", f"утверждён, версия {m['version']}, отпечаток {m['sha256'][:12]}",
+             "владелец (кнопка в Telegram)")
     ctx().event("project_approved", project=pid, mandate=m["id"])
     return "ok"
 
@@ -451,8 +460,12 @@ def step_stage_open(pid: str, no: int) -> dict:
         if head != base:
             st.stage_update(pid, no, head_sha=head)
         st.log(pid, "этап начат", stage=no, branch=branch, base=base[:12])
+    replaced = st.card(pid).get("replaced") or {}
     for t in stg["tasks"]:
-        st.ptask_add(pid, no, t["key"], t["title"], t["text"], t["deps"], t["criteria"], "план проекта", "plan")
+        deps: list[str] = []
+        for d in t["deps"]:                           # переделанная советом задача → её новые задачи
+            deps += replaced.get(d, [d])
+        st.ptask_add(pid, no, t["key"], t["title"], t["text"], deps, t["criteria"], "план проекта", "plan")
     st.project_update(pid, stage_no=no)
     return {"ok": True}
 
@@ -519,14 +532,17 @@ def step_tick(pid: str, no: int) -> dict:
                 st.ptask_update(pid, t["key"], status="переписывается")
                 out["rewrite"].append({"key": t["key"], "failure": _failure(st, t["task_id"])})
         elif status == "остановлена" or status == "лимит":
-            st.ptask_update(pid, t["key"], status="ждёт")          # «стоп»/лимит: начнём заново без потерь
+            # «стоп»/лимит: начнём заново без потерь — новой попыткой (новая задача, тот же ключ проекта)
+            st.ptask_update(pid, t["key"], status="ждёт", attempts=t["attempts"] + 1)
             st.log(pid, "задача вернулась в очередь", key=t["key"], task=t["task_id"], why=status)
         elif status in FAIL_BLOCK:
             st.ptask_update(pid, t["key"], status="блокер")
-            _note(st, pid, t["key"], f"{t['task_id']}: {status}")
+            why = next((x.get("reason", "") for x in reversed(st.task_log(t["task_id"])) if x["phase"] == status), "")
+            _note(st, pid, t["key"], f"{t['task_id']}: {status}. {why}"[:400])
         else:
             running += 1
     tasks = st.ptasks(pid)
+    _sync_memory(st, pid, tasks)
     blockers = [t for t in tasks if t["status"] == "блокер"]
     if blockers:
         out["state"] = "blocked"
@@ -563,11 +579,18 @@ def step_tick(pid: str, no: int) -> dict:
                 out["say"].append(f"{pid} «{p['name']}»: на сегодня потолок задач проекта ({budget['tasks_per_day']}) "
                                   "исчерпан — продолжу завтра сам.")
             break
+        if st.used(f"p:{pid}:fires") >= budget.get("fires_per_day", 10 ** 9):
+            if _once(st, pid, "fires"):
+                out["say"].append(f"{pid} «{p['name']}»: на сегодня потолок запусков исполнителя проекта "
+                                  f"({budget['fires_per_day']}) исчерпан — продолжу завтра сам.")
+            break
         tid, why = st.create_task_limited(_task_text(st, p, no, t), S.MAX_TASKS_PER_DAY,
                                           key=f"{pid}:{t['key']}:{t['attempts']}")
         if not tid:
             if _once(st, pid, "global"):
-                out["say"].append(f"{pid}: {why} Продолжу, когда появится место.")
+                out["say"].append(f"{pid} «{p['name']}»: " + {"limit": "на сегодня общий потолок задач исчерпан.",
+                                  "stopped": "действует «СТОП»."}.get(why, f"задача не создана ({why}).")
+                                  + " Продолжу, когда появится место.")
             break
         st.take(f"p:{pid}:tasks", budget["tasks_per_day"])
         st.card_update(tid, project=pid, stage_no=no, ptask=t["key"], stage_branch=stage["branch"])
@@ -615,10 +638,15 @@ def step_apply_rewrite(pid: str, key: str, data: dict | None) -> None:
         st.ptask_add(pid, old["stage_no"], t["key"].strip(), t["title"], t["text"], deps, t["criteria"],
                      "совет: переделка", "rewrite")
     st.ptask_update(pid, key, status="переписана")
+    replaced = st.card(pid).get("replaced") or {}
+    replaced[key] = keys
+    st.card_update(pid, replaced=replaced)
     for t in tasks.values():
         if key in t["deps"]:
             st.ptask_update(pid, t["key"], deps=[d for d in t["deps"] if d != key] + keys)
     st.log(pid, "задача переделана советом", key=key, new=keys, why=(data or {}).get("why", "")[:200])
+    remember(st, pid, f"задача {key}", f"переделана советом: {', '.join(keys)} — {(data or {}).get('why', '')[:200]}",
+             "совет (GPT)")
 
 
 @DBOS.step()
@@ -664,6 +692,8 @@ def step_stage_done(pid: str, no: int, verdicts: dict, ci: str, pr: str) -> None
     p, stage = st.project(pid), st.stage(pid, no)
     st.stage_update(pid, no, status="готов")
     st.log(pid, "этап готов", stage=no, pr=pr, ci=ci)
+    remember(st, pid, f"этап {no}", f"готов: {stage['title'][:100]}; CI — {ci}; PR этапа → main: {pr}",
+             "оба архитектора (проверка этапа)")
     tasks = [t for t in st.ptasks(pid, no) if t["status"] == "принята"]
     chat = ctx().owner_chat()
     if chat:
@@ -927,4 +957,198 @@ def step_go_all_projects() -> list[str]:
         st.project_update(pid, status="идёт")
         st.log(pid, "продолжен командой /go")
     return ids
+
+
+# ================================================================ единый реестр: поручение против задач проектов
+@DBOS.step()
+def step_triage_input(task_id: str) -> dict | None:
+    """Идущие проекты и их задачи — для сверки нового поручения. None — сверять не с чем."""
+    st = ctx().store
+    card = st.card(task_id)
+    if card.get("project"):
+        return None
+    live = st.projects(("идёт", "пауза", "остановлен", "блокер"))
+    if not live:
+        return None
+    return {"order": card.get("text", ""), "projects": [
+        {"id": p["id"], "name": p["name"], "goal": p["goal"][:300], "stage": p["stage_no"],
+         "tasks": [{"key": t["key"], "title": t["title"], "status": t["status"], "text": t["text"][:300]}
+                   for t in st.ptasks(p["id"]) if t["status"] != "переписана"][:40]} for p in live]}
+
+
+@DBOS.step()
+def step_triage_apply(task_id: str, v: dict) -> str:
+    """«дубль» — задача не создаётся; «противоречие» — один вопрос владельцу с вариантами; «новое» — задача
+    проекта (её запустит планировщик проекта); «вне проектов» — обычная задача."""
+    from . import launch
+    st = ctx().store
+    oid, _ = st.order_add("telegram", task_id, st.card(task_id).get("text", ""))
+    verdict = v.get("verdict")
+    p = st.project(v.get("project") or "") if v.get("project") else None
+    st.order_update(oid, verdict=verdict, project_id=(p or {}).get("id"), task_ref=v.get("task_key"))
+    st.log(task_id, "сверка с проектами", verdict=verdict, project=(p or {}).get("id"), key=v.get("task_key"))
+    chat = ctx().owner_chat()
+    if verdict == "дубль" and p:
+        t = next((x for x in st.ptasks(p["id"]) if x["key"] == v.get("task_key")), None)
+        if t:
+            launch.phase(task_id, "дубль", key=t["key"])
+            if chat:
+                ctx().tg.send(chat, f"{task_id}: такое поручение уже есть — задача {t['key']} «{t['title'][:80]}» "
+                                    f"проекта {p['id']} «{p['name']}» ({t['status']}). Новую не создаю.")
+            return "final"
+    if verdict == "противоречие" and p:
+        launch.phase(task_id, "вопрос владельцу", key=v.get("task_key"))
+        if chat:
+            opts = [f"{i}) {o[:200]}" for i, o in enumerate((v.get("options") or [])[:4], 1)]
+            ctx().tg.send(chat, "\n".join([f"{task_id}: поручение расходится с прежним решением по проекту "
+                                           f"{p['id']} «{p['name']}» (задача {v.get('task_key') or '—'}).",
+                                           v.get("question", "")[:400], *opts,
+                                           "Ответьте сообщением, какой вариант выбрать, — я поставлю задачу так."]))
+        return "final"
+    if verdict == "новое" and p and p["status"] in ("идёт", "пауза", "остановлен", "блокер"):
+        no = v.get("stage_no") or p["stage_no"] or 1
+        no = no if st.stage(p["id"], no) else p["stage_no"]
+        n = 1 + sum(1 for t in st.ptasks(p["id"], no))
+        key = f"{no}.{50 + n}"
+        text = st.card(task_id).get("text", "")
+        st.ptask_add(p["id"], no, key, text[:80], text, [], ["выполнено по поручению владельца", "тесты проходят"],
+                     f"поручение владельца ({task_id})", "order")
+        launch.phase(task_id, "в проекте", project=p["id"], key=key)
+        remember(st, p["id"], f"задача {key}", f"добавлена по поручению владельца: {text[:300]}",
+                 f"владелец ({task_id})")
+        if chat:
+            ctx().tg.send(chat, f"{task_id}: поручение добавлено в проект {p['id']} «{p['name']}» задачей {key} "
+                                f"(этап {no}). Сделаю в рамках проекта.")
+        wake(p["id"])
+        return "final"
+    return "continue"
+
+
+def triage(task_id: str) -> str:
+    """Новое поручение сначала сверяется с задачами идущих проектов (один вызов архитектора Claude)."""
+    from . import launch
+    inp = step_triage_input(task_id)
+    if not inp:
+        return "continue"
+    v = launch.arch(task_id, "claude", "triage", 1, inp)
+    if isinstance(v, str):
+        return v                                  # «stopped» или «error» (о сбое архитектора владельцу уже сказано)
+    return step_triage_apply(task_id, v)
+
+
+# ================================================================ память проекта (Markdown), сводка, копия знаний
+def remember(st, pid: str, topic: str, text: str, source: str) -> None:
+    """Решение — в память проекта (источник, дата, версия; прежнее по теме — «заменено»). Пишет только ядро."""
+    from . import memory
+    try:
+        memory.add_decision(st, pid, topic, text, source)
+        memory.update_project(st, pid)
+    except Exception as e:                 # память не должна останавливать проект
+        ctx().event("memory_error", project=pid, error=str(e)[:200])
+
+
+def _sync_memory(st, pid: str, tasks: list[dict]) -> None:
+    """Файл проекта обновляется, когда меняются статусы задач (не на каждом ходе планировщика)."""
+    from . import memory
+    sig = "|".join(f"{t['key']}:{t['status']}" for t in tasks) + f"|{(st.project(pid) or {}).get('status')}"
+    if st.card(pid).get("memory_sig") == sig:
+        return
+    st.card_update(pid, memory_sig=sig)
+    try:
+        memory.update_project(st, pid)
+    except Exception as e:
+        ctx().event("memory_error", project=pid, error=str(e)[:200])
+
+
+def summary_text(st) -> str:
+    """Ежедневная сводка: что сделано за сутки, что идёт, блокеры, расход."""
+    from . import memory
+    since = int(time.time()) - 24 * 3600
+    live = st.projects(("идёт", "пауза", "остановлен", "блокер", "ждёт утверждения", "совет"))
+    live += [p for p in st.projects(("готов",)) if (p.get("updated_at") or 0) >= since]   # закончен за сутки
+    if not live:
+        return ""
+    lines = ["Сводка STRONG на 09:00"]
+    for p in live:
+        log = [x for x in st.task_log(p["id"]) if x["ts"] >= since]
+        merged = [x for x in log if x["phase"] == "задача влита в ветку этапа"]
+        stages = [x for x in log if x["phase"] == "этап готов"]
+        tasks = st.ptasks(p["id"])
+        going = [t for t in tasks if t["status"] == "идёт"]
+        blocked = [t for t in tasks if t["status"] == "блокер"]
+        lines += [f"\n{p['id']} «{p['name']}» — {p['status']}, этап {p['stage_no']}",
+                  f"Сделано за сутки: задач влито {len(merged)}"
+                  + (f", этапов готово {len(stages)}" if stages else "")
+                  + (": " + ", ".join(x.get("key", "") for x in merged[:10]) if merged else ""),
+                  "Идёт: " + (", ".join(f"{t['key']} {t['title'][:40]}" for t in going[:6]) or "—"),
+                  "Блокеры: " + (", ".join(f"{t['key']}" for t in blocked) or "нет"),
+                  f"Расход сегодня: задач {st.used(f'p:{p['id']}:tasks')}, запусков исполнителя "
+                  f"{st.used(f'p:{p['id']}:fires')}, обращений к архитекторам "
+                  f"{st.used(f'p:{p['id']}:arch')}; токенов Claude за проект "
+                  f"{int(st.get(f'claude_tokens:{p['id']}') or 0)}"
+                  + (f", доля недели ≈{share_pct(st, p):.0f} % из {p['budget']['claude_share']} %"
+                     if share_pct(st, p) is not None and p.get("budget") else ""),
+                  f"Память: {memory.project_rel(p)}"]
+    return "\n".join(lines)
+
+
+def share_pct(st, p: dict) -> float | None:
+    tpp = float(st.get("claude_tokens_per_pct") or 0)
+    if tpp <= 0:
+        return None
+    used = int(st.get(f"claude_tokens:{p['id']}") or 0) - int(st.get(f"claude_week_base:{p['id']}") or 0)
+    return used / tpp
+
+
+@DBOS.step()
+def step_summary() -> str:
+    return summary_text(ctx().store)
+
+
+@DBOS.step()
+def step_daily() -> dict:
+    from . import memory
+    st = ctx().store
+    try:
+        b = memory.backup()
+    except Exception as e:
+        b = None
+        ctx().event("knowledge_backup_error", error=str(e)[:200])
+    text = summary_text(st)
+    chat = ctx().owner_chat()
+    if text and chat:
+        ctx().tg.send(chat, text)
+    return {"backup": b, "summary": bool(text)}
+
+
+@DBOS.workflow()
+def daily_flow(day: str) -> None:
+    step_daily()
+
+
+DAILY_HOUR = 9                               # 09:00 по Астане
+
+
+def daily_due(now_astana) -> str | None:
+    """День, за который пора сводка и копия знаний (с 09:00 по Астане), или None."""
+    if now_astana.hour < DAILY_HOUR:
+        return None
+    return now_astana.strftime("%Y-%m-%d")
+
+
+def daily_loop(stop_event) -> None:
+    """Раз в минуту: наступило 09:00 по Астане — процесс сводки дня (номер процесса = дата: второй раз за день
+    не запустится, после перезапуска ядра — тоже)."""
+    from datetime import datetime
+    from .store import ASTANA
+    while not stop_event.wait(60):
+        try:
+            day = daily_due(datetime.now(ASTANA))
+            st = ctx().store
+            if day and st.get("daily_last") != day:
+                with SetWorkflowID(f"daily-{day}"):
+                    DBOS.start_workflow(daily_flow, day)
+                st.set("daily_last", day)
+        except Exception as e:
+            ctx().event("daily_error", error=str(e)[:200])
 
