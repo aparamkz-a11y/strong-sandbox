@@ -259,6 +259,9 @@ def step_collect_work(task_id: str, gen: int, job_id: str) -> dict:
                        + f". Разрешены {', '.join(S.WORK_RESULT_EXT)}")
     if not taken:
         remarks.append("в output/ нет файлов результата")
+        said = _report_words(tree.files.get("report.json"))
+        if said:          # T-0019: исполнитель остановился, а причина была только в его отчёте
+            remarks.append(f"исполнитель написал в report.json: {said}")
     if len(taken) > S.WORK_MAX_RESULTS:
         remarks.append(f"слишком много файлов результата: {len(taken)}, можно не больше {S.WORK_MAX_RESULTS}")
     report = None
@@ -283,6 +286,19 @@ def step_collect_work(task_id: str, gen: int, job_id: str) -> dict:
     return {"kind": "ok", "files": names}
 
 
+def _report_words(item) -> str:
+    """Статус и итог из report.json исполнителя, если отчёт есть (даже не по форме) — для замечания доработки."""
+    if not item:
+        return ""
+    try:
+        r = json.loads(item[0].decode(errors="replace"))
+    except ValueError:
+        return ""
+    if not isinstance(r, dict):
+        return ""
+    return " — ".join(str(r.get(k))[:300] for k in ("status", "summary") if r.get(k))
+
+
 def render_work(task_id: str, gen: int) -> dict:
     """Текстовый вид файлов для архитекторов — отдельная работа в слоте исполнителя без модели и сети."""
     res = run_role(task_id, f"{task_id}-render{gen}", roles.EXEC_SLOTS, {"role": "render", "purpose": "render",
@@ -290,10 +306,39 @@ def render_work(task_id: str, gen: int) -> dict:
     if res["status"] != "ok":
         return {"status": res["status"], "why": res.get("why", "")}
     try:
-        files = json.loads(res["out"].get("result") or "{}").get("files") or []
+        data = json.loads(res["out"].get("result") or "{}")
     except ValueError:
-        files = []
-    return {"status": "ok", "files": files if isinstance(files, list) else []}
+        data = {}
+    files = data.get("files") if isinstance(data.get("files"), list) else []
+    recalc = data.get("recalc") if isinstance(data.get("recalc"), dict) else {}
+    if recalc:
+        step_take_recalc(task_id, f"{task_id}-render{gen}", recalc)
+    return {"status": "ok", "files": files}
+
+
+@DBOS.step()
+def step_take_recalc(task_id: str, job_id: str, recalc: dict) -> None:
+    """Книги Excel с пересчитанными формулами заменяют книги результата в закрытой папке ядра — владельцу
+    уходят файлы со значениями. Пересчёт не удался — книга остаётся как есть, владельцу об этом пишется."""
+    from pathlib import Path
+    st = ctx.store
+    card = st.card(task_id)
+    names = set(card.get("work_files") or [])
+    done, failed = [], {}
+    result_path = roles.results_dir() / f"{job_id}.tar"
+    tree = gitops.read_tar(result_path.read_bytes(), max_file=S.WORK_MAX_FILE, max_total=S.WORK_MAX_TOTAL) \
+        if result_path.exists() else None
+    for name, status in recalc.items():
+        if name not in names or not name.lower().endswith(".xlsx"):
+            continue
+        item = tree.files.get(f"output/{name}") if tree else None
+        if status == "ok" and item and item[0][:2] == b"PK":
+            roles._write(Path(card["work_dir"]) / name, item[0], 0o600)
+            done.append(name)
+        else:
+            failed[name] = str(status)[:200] if status != "ok" else "пересчитанная книга не получена"
+    st.card_update(task_id, recalc_failed=failed)
+    st.log(task_id, "пересчёт формул", done=done, failed=failed)
 
 
 @DBOS.step()
@@ -315,6 +360,8 @@ def step_deliver_work(task_id: str, verdicts: dict) -> None:
         f"GPT: {verdicts['gpt'].get('summary', '')[:200]}",
         f"Claude: {verdicts['claude'].get('summary', '')[:200]}",
         "Файлы: " + ", ".join(names) + " — ниже. В GitHub ничего не отправлялось.",
+        *([f"Формулы не пересчитаны в: {', '.join(sorted(card['recalc_failed']))} — файл отдан как есть, "
+           "значения посчитает Excel при открытии."] if card.get("recalc_failed") else []),
         usage_text(task_id)]))
     for name in names:
         p = Path(card["work_dir"]) / name

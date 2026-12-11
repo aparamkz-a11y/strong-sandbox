@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import stat
 import subprocess
 import sys
@@ -41,6 +42,24 @@ HOME = Path(os.environ.get("HOME", "/nonexistent"))
 BIN = Path(os.environ.get("STRONG_BIN_DIR", "/opt/strong/bin"))
 SRC = Path(os.environ.get("STRONG_SRC_DIR", "/opt/strong/src"))
 OFFICE_PY = Path(os.environ.get("STRONG_OFFICE_PYTHON", "/opt/strong/office-venv/bin/python"))
+SOFFICE = Path(os.environ.get("STRONG_SOFFICE", "/usr/bin/soffice"))
+RECALC_TIMEOUT = 120                 # на одну книгу
+RECALC_MAX = 20 * 1024 * 1024
+# Профиль LibreOffice на один пересчёт: формулы книг Excel пересчитываются при открытии всегда,
+# макросы выключены (наивысший уровень защиты и запрет выполнения).
+LO_PROFILE = """<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" \
+xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="OOXMLRecalcMode" oor:op="fuse">\
+<value>0</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Formula/Load"><prop oor:name="ODFRecalcMode" oor:op="fuse">\
+<value>0</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" \
+oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" \
+oor:op="fuse"><value>true</value></prop></item>
+</oor:items>
+"""
 JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
 MODEL_RE = re.compile(r"[a-z0-9][a-z0-9.\-]{0,40}")
 TASK_RE = re.compile(r"T-\d{4}")
@@ -359,10 +378,52 @@ def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
     return res
 
 
+def recalc_xlsx(workdir: Path, soffice: Path | None = None) -> dict[str, str]:
+    """Пересчёт формул в книгах результата (output/*.xlsx) LibreOffice без интерфейса: openpyxl пишет формулы
+    без посчитанных значений. Входные файлы владельца не трогаются. Итог по книге: «ok» или причина;
+    при неудаче книга остаётся как была."""
+    soffice = soffice or SOFFICE
+    books = sorted(p for p in (workdir / "output").glob("*") if p.is_file() and p.suffix.lower() == ".xlsx")
+    if not books:
+        return {}
+    if not soffice.exists():
+        return {p.name: "LibreOffice не установлен" for p in books}
+    status: dict[str, str] = {}
+    for book in books:
+        tmp = Path(tempfile.mkdtemp(prefix="recalc-", dir=str(HOME / "work")))
+        try:
+            (tmp / "profile" / "user").mkdir(parents=True)
+            (tmp / "profile" / "user" / "registrymodifications.xcu").write_text(LO_PROFILE)
+            (tmp / "in").mkdir()
+            src = tmp / "in" / "book.xlsx"              # своё имя: имя владельца не попадает в командную строку
+            shutil.copyfile(book, src)
+            env = {"HOME": str(tmp), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": str(tmp)}
+            r = subprocess.run([str(soffice), "--headless", "--norestore", "--nolockcheck", "--nodefault",
+                                "--nofirststartwizard", f"-env:UserInstallation=file://{tmp / 'profile'}",
+                                "--convert-to", "xlsx", "--outdir", str(tmp / "out"), str(src)],
+                               capture_output=True, env=env, cwd=tmp, timeout=RECALC_TIMEOUT)
+            out = tmp / "out" / "book.xlsx"
+            if r.returncode != 0 or not out.is_file():
+                status[book.name] = f"LibreOffice: код {r.returncode}"
+            elif out.stat().st_size > RECALC_MAX or out.read_bytes()[:2] != b"PK":
+                status[book.name] = "LibreOffice вернул не книгу Excel"
+            else:
+                shutil.copyfile(out, book)
+                status[book.name] = "ok"
+        except subprocess.TimeoutExpired:
+            status[book.name] = "пересчёт не уложился во время"
+        except OSError as e:
+            status[book.name] = f"пересчёт: {type(e).__name__}"
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return status
+
+
 def run_render(job: dict, workdir: Path) -> dict:
     """Текстовый вид файлов «работы» для архитекторов (office/render.py). Без модели, ключа и сети:
     модель не запускается, окружение — без прокси. Лимиты — у юнита (память, процессор, время)."""
     t0 = time.time()
+    recalc = recalc_xlsx(workdir)          # до разбора: архитекторы видят посчитанные значения
     env = {"HOME": str(HOME), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
     try:
         r = subprocess.run([str(OFFICE_PY), "-I", str(SRC / "office" / "render.py"), str(workdir)],
@@ -376,6 +437,7 @@ def run_render(job: dict, workdir: Path) -> dict:
     if r.returncode != 0 or not isinstance(data, dict):
         return {"ok": False, "error": "other",
                 "error_text": redact(r.stderr.decode(errors="replace"))[-800:] or "разбор не удался"}
+    data["recalc"] = recalc
     return {"ok": True, "result": json.dumps(data, ensure_ascii=False)[:600_000], "structured": None,
             "seconds": round(time.time() - t0, 1)}
 
@@ -510,6 +572,14 @@ def main() -> int:
         token = ""                                  # модели нет: ключ не нужен
         extract((JOBS / "input.tar").read_bytes(), work)
         res = run_render(job, work)
+        if res.get("ok") and '"ok"' in res.get("result", ""):     # есть пересчитанные книги — отдать ядру
+            try:
+                tmp = OUT / f".{job_id}.tar.tmp"
+                tmp.write_bytes(pack(work, {"output"}))
+                os.chmod(tmp, 0o640)
+                os.replace(tmp, OUT / f"{job_id}.tar")
+            except OSError as e:
+                res.update(ok=False, error="other", error_text=f"пересчитанные книги не упакованы: {type(e).__name__}")
     elif kind == "claude-arch":
         if (JOBS / "snapshot.tar").exists():
             extract((JOBS / "snapshot.tar").read_bytes(), work)

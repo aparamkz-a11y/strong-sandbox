@@ -4,7 +4,8 @@
 #   bash strong-install.sh <40 знаков SHA>
 #
 # Что делает (и печатает это перед началом):
-#   1. Ставит пакеты Ubuntu: python3-venv, bubblewrap, socat, sqlite3, fonts-dejavu-core (больше ничего).
+#   1. Ставит пакеты Ubuntu: python3-venv, bubblewrap, socat, sqlite3, fonts-dejavu-core,
+#      libreoffice-calc-nogui — пересчёт формул в книгах Excel результата «работы» (больше ничего).
 #   2. Скачивает репозиторий ровно этого коммита в /opt/strong/src (каталог root) и сверяет SHA.
 #      Если этот файл отличается от установщика в коммите — запускает установщик из коммита.
 #   3. Создаёт пользователей ролей без входа, sudo и docker; папки с явными правами.
@@ -70,7 +71,7 @@ if [ "${STRONG_INSTALL_REEXEC:-}" != 1 ]; then
   say "STRONG · ЗАПУСК-1 · установщик для коммита $SHA"
   cat <<EOF
 Что будет изменено на сервере:
-  • пакеты Ubuntu: python3-venv bubblewrap socat sqlite3 fonts-dejavu-core
+  • пакеты Ubuntu: python3-venv bubblewrap socat sqlite3 fonts-dejavu-core libreoffice-calc-nogui
   • /opt/strong — код STRONG этого коммита, Claude Code $CLAUDE_VER, Codex $CODEX_VER,
     окружения Python (ядро, Hermes, голос, файлы Excel/Word/PDF), модель расшифровки голоса (whisper small)
   • пользователи без входа и без sudo: ${ALL_USERS[*]}
@@ -90,7 +91,8 @@ fi
 # ---------------------------------------------------------------- 1. пакеты
 say "1/9 Пакеты Ubuntu"
 need=()
-for p in python3-venv python3-pytest bubblewrap socat sqlite3 git curl ca-certificates nftables fonts-dejavu-core; do
+for p in python3-venv python3-pytest bubblewrap socat sqlite3 git curl ca-certificates nftables fonts-dejavu-core \
+         libreoffice-calc-nogui; do
   dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || need+=("$p")
 done
 if [ ${#need[@]} -gt 0 ]; then

@@ -873,3 +873,33 @@ def test_work_prompts_do_not_require_strong_report():
                  prompts.verdict_prompt(card, code, "diff", None, "ok", 1)):
         assert prompts.REPORT_RULE in text and "Только для вида code" in text
     assert prompts.WORK_REPORT_RULE in prompts.KIND_RULE
+
+
+def test_role_render_recalculates_result_books_only(role, tmp_path):
+    """3.10.2: разбор пересчитывает формулы книг результата (LibreOffice без интерфейса, профиль на один
+    пересчёт, макросы выключены) и отдаёт их ядру; входные файлы не трогает; без LibreOffice — причина."""
+    fake = tmp_path / "soffice"
+    fake.write_text("#!/usr/bin/env python3\n"
+                    "import sys, pathlib, shutil\n"
+                    "a = sys.argv[1:]\n"
+                    "prof = [x for x in a if x.startswith('-env:UserInstallation=file://')][0].split('file://', 1)[1]\n"
+                    "xcu = (pathlib.Path(prof) / 'user' / 'registrymodifications.xcu').read_text()\n"
+                    "assert 'OOXMLRecalcMode' in xcu and 'DisableMacrosExecution' in xcu\n"
+                    "out = pathlib.Path(a[a.index('--outdir') + 1]); out.mkdir(parents=True, exist_ok=True)\n"
+                    "src = pathlib.Path(a[-1]); assert src.name == 'book.xlsx'\n"
+                    "(out / 'book.xlsx').write_bytes(src.read_bytes() + b'-recalc')\n")
+    fake.chmod(0o755)
+    files = {"input.tar": tar_of({"output/итог.xlsx": "PK-book", "input/прайс.xlsx": "PK-owner",
+                                  "output/x.md": "# x\n"})}
+    res, tar = role("exec1", {"job_id": "T-0001-render1", "kind": "render", "task_id": "T-0001", "gen": 1,
+                              "timeout": 60}, files,
+                    extra_env={"STRONG_OFFICE_PYTHON": sys.executable, "STRONG_SOFFICE": str(fake)})
+    assert res["ok"] and json.loads(res["result"])["recalc"] == {"итог.xlsx": "ok"}
+    with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
+        names = {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
+    assert names["output/итог.xlsx"] == b"PK-book-recalc" and not any(n.startswith("input/") for n in names)
+    res, tar = role("exec1", {"job_id": "T-0001-render2", "kind": "render", "task_id": "T-0001", "gen": 2,
+                              "timeout": 60}, files,
+                    extra_env={"STRONG_OFFICE_PYTHON": sys.executable, "STRONG_SOFFICE": str(tmp_path / "нет")})
+    assert res["ok"] and json.loads(res["result"])["recalc"] == {"итог.xlsx": "LibreOffice не установлен"}
+    assert tar is None

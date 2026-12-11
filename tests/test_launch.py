@@ -76,6 +76,7 @@ class World:
         self.exec_fn = default_exec
         self.errors: list[dict] = []          # ошибки ролей по очереди: {"error": "limit", ...}
         self.voice_text = "задача: сделай калькулятор"
+        self.recalc = None          # пересчёт формул в разборе: функция(имя, байты) -> байты | str (ошибка)
         self.prs: dict[str, dict] = {}
         self.checks = "success"
         self.tg_files: dict[str, bytes] = {}   # файлы владельца в «Telegram»: номер → содержимое
@@ -179,11 +180,21 @@ class World:
             import tempfile
             sys.path.insert(0, str(ROOT / "office"))
             import render
+            tree = untar(files["input.tar"])
+            recalc, out = {}, {}
+            for name in [n for n in tree if n.startswith("output/") and n.endswith(".xlsx")]:
+                if self.recalc is None:
+                    break
+                r = self.recalc(name[len("output/"):], tree[name])
+                recalc[name[len("output/"):]] = "ok" if isinstance(r, bytes) else r
+                if isinstance(r, bytes):
+                    tree[name] = out[name] = r
             with tempfile.TemporaryDirectory() as d:
-                for name, data in untar(files["input.tar"]).items():
+                for name, data in tree.items():
                     (Path(d) / name).parent.mkdir(parents=True, exist_ok=True)
                     (Path(d) / name).write_bytes(data if isinstance(data, bytes) else data.encode())
-                return {"ok": True, "result": json.dumps({"files": render.render(Path(d))}, ensure_ascii=False)}, None
+                res = {"files": render.render(Path(d)), "recalc": recalc}
+                return {"ok": True, "result": json.dumps(res, ensure_ascii=False)}, (make_tar(out) if out else None)
         raise AssertionError(kind)
 
 
