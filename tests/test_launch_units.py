@@ -605,6 +605,16 @@ def test_selftest_task_facts_reads_core_db(tmp_path, monkeypatch):
     assert "проверка путей ядром | пропущено в отправку | sandbox/b5/сводка.md" in text
     assert "прокси выхода" in text
     assert "секретный текст владельца" not in text
+    # «работа»: отчёт исполнителя — report.json в корне архива (T-0019: «нет отчёта» скрывал причину)
+    with tarfile.open(tmp_path / "core" / "results" / f"{tid}-exec2.tar", "w") as tf:
+        data = '{"status": "не готово", "summary": "причина остановки"}'.encode()
+        ti = tarfile.TarInfo("report.json")
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+    m.rows.clear()
+    m.task_facts(tid)
+    rep = [r for r in m.rows if r[1] == "отчёт исполнителя" and r[2].endswith("exec2.tar")]
+    assert rep and "причина остановки" in rep[0][3], m.rows
 
 
 def free_port() -> int:
