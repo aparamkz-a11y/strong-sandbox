@@ -99,6 +99,18 @@ def _snapshot(sha: str, limit: int = 40_000) -> str:
 
 def _owner_texts(task_id: str) -> list[str]:
     card = ctx.store.card(task_id)
+    if card.get("project"):
+        # задача проекта: её текст написан из карточки проекта (поручение, план, задача архитекторов);
+        # у утверждённого открытого проекта он не закрытый — проверка: projects.closed_owner_texts
+        from . import projects
+        closed = projects.closed_owner_texts(ctx.store, card["project"])
+        recent = list(card.get("owner_texts", []))
+        if closed:                                        # закрытый проект — и текст задачи закрыт
+            return closed + [card.get("text", "")] + recent
+        # утверждённый открытый проект: среди недавних сообщений владельца само поручение «Проект: …» —
+        # тоже текст карточки проекта; остальные сообщения владельца остаются закрытыми
+        order = (ctx.store.card(card["project"]).get("text") or "").strip()
+        return [t for t in recent if not (order and order in t)]
     return [card.get("text", "")] + list(card.get("owner_texts", []))
 
 
@@ -805,9 +817,15 @@ def step_mandate(task_id: str, gen: int, kind: str, remarks: list) -> str:
     from . import projects
     st = ctx.store
     src = projects.mandate_source(st, task_id, gen)
+    card = st.card(task_id)
+    if not src and card.get("project"):
+        # задача проекта без действующего мандата (проект остановлен, мандат отозван): кнопку владельцу
+        # не шлём — задача останавливается, планировщик проекта поставит её заново после «продолжить»
+        step_fail(task_id, "остановлена", f"{task_id}: мандат проекта {card['project']} сейчас не действует — "
+                                          "задача остановлена, проект продолжит её сам.")
+        return "stopped"
     if not src:
         return ""
-    card = st.card(task_id)
     if not st.auto_approve(task_id, gen, card["plan_hash"], src):
         return "stopped"
     st.log(task_id, "разрешено без кнопки", gen=gen, source=src, hash=card["plan_hash"][:12])

@@ -51,7 +51,9 @@ def mandate_source(store, task_id: str, gen: int) -> str | None:
     if pid:
         p = store.project(pid)
         m = store.mandate_active(project_scope(pid)) if p else None
-        if not p or not m or p.get("mandate_id") != m["id"] or p["status"] != "идёт":
+        # «блокер» — одна задача ждёт владельца, остальные задачи проекта идут по мандату дальше;
+        # «остановлен», «пауза», закрытый проект — мандат не действует (и кнопки не будет: step_mandate)
+        if not p or not m or p.get("mandate_id") != m["id"] or p["status"] not in ("идёт", "блокер"):
             return None
         # открытое хранилище в проекте — только учебный проект, карточку которого владелец утвердил
         # с пометкой «результат будет виден всем»; хранилище задачи — хранилище проекта
@@ -466,11 +468,29 @@ def wait_go(pid: str) -> bool:
         DBOS.recv("wake", timeout_seconds=S.PROJECT_POLL_SEC)
 
 
+def public_approved(st, pid: str) -> bool:
+    """Открытый учебный проект, карточку которого владелец утвердил с пометкой «результат будет виден всем»:
+    действующий мандат проекта и вид хранилища «public»."""
+    p = st.project(pid) if pid else None
+    if not p or p.get("visibility") != "public" or not p.get("mandate_id"):
+        return False
+    m = st.mandate_active(project_scope(pid))
+    return bool(m) and m["id"] == p["mandate_id"]
+
+
+def closed_owner_texts(st, pid: str) -> list[str]:
+    """Тексты владельца, которые не должны попасть в GitHub, для задач и этапов проекта. Текст карточки
+    проекта (поручение и план) у утверждённого открытого проекта закрытым не считается: владелец утвердил,
+    что результат виден всем, а код неизбежно повторяет его фразы. Закрытые слова проверяются всегда."""
+    if public_approved(st, pid):
+        return []
+    return [st.card(pid).get("text", "")]
+
+
 def _clean(st, pid: str, text: str, neutral: str) -> str:
     """Тексты для GitHub (коммиты слияния, PR этапа) — та же проверка, что тексты PR задач."""
     from . import privacy
-    owner = [st.card(pid).get("text", "")]
-    return neutral if privacy.problems(text, owner, S.PRIVATE_WORDS) else text
+    return neutral if privacy.problems(text, closed_owner_texts(st, pid), S.PRIVATE_WORDS) else text
 
 
 @DBOS.step()

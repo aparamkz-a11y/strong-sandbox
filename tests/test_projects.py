@@ -386,7 +386,8 @@ def _tick_world(tmp_path, monkeypatch, owner_text="Проект: справоч�
     monkeypatch.setattr(launch, "ctx", SimpleNamespace(store=st, tg=None, owner_chat=lambda: None,
                                                        is_stopped=lambda: flags["stopped"],
                                                        event=lambda *a, **k: None))
-    pid = st.project_create("справочник", "цель", S.REPO or "o/r", "public", "t")
+    monkeypatch.setattr(S, "REPO", "o/r")
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
     st.card_update(pid, text=owner_text)
     st.project_update(pid, status="идёт", stage_no=1, plan={"stages": [{"no": 1, "title": "модули", "tasks": []}]},
                       budget={"tasks_per_day": 15, "fires_per_day": 40, "arch_per_day": 150, "claude_share": 20})
@@ -505,3 +506,78 @@ def test_memory_document_card_timestamp_is_not_a_card_number(tmp_path, monkeypat
     monkeypatch.setattr(memory, "_today", lambda: "2026-12-11")
     saved = memory.save_documents([{"path": str(src), "name": "a.md", "sha256": "0" * 64}], "в память: встреча")
     assert saved == ["inbox/20261211-125301-a.md.md"]
+
+
+# ================================================================ живая проверка P-002
+def test_mandate_keeps_working_while_project_has_blocker_and_never_asks_button(tmp_path, monkeypatch):
+    """P-002: блокер одной задачи (статус проекта «блокер») — остальные задачи проекта идут по мандату
+    дальше без кнопок; без действующего мандата (стоп) задача проекта останавливается молча, кнопки нет."""
+    w = _tick_world(tmp_path, monkeypatch)
+    from core import launch, projects
+    st, pid = w.st, w.pid
+    m = st.mandate_put(projects.project_scope(pid), "мандат проекта")
+    assert st.mandate_approve(m["id"], m["sha256"][:8], 1) == "ok"
+    st.project_update(pid, mandate_id=m["id"], status="блокер")
+    tid, _ = st.create_task_limited("доработка задачи проекта", 50)
+    st.card_update(tid, project=pid, kind="code", plan_hash="h2")
+    assert projects.mandate_source(st, tid, 2) == f"мандат проекта {pid} (версия 1)"
+    sent = []
+    monkeypatch.setattr(launch, "step_ask_owner", lambda *a: sent.append(a) or True)
+    fails = []
+    monkeypatch.setattr(launch, "step_fail", lambda t, status, text: fails.append((t, status)))
+    mandate = getattr(launch.step_mandate, "__wrapped__", launch.step_mandate)
+    assert mandate(tid, 2, "code", []).startswith("мандат проекта")
+    st.project_update(pid, status="остановлен")                  # «стоп справочник»
+    assert projects.mandate_source(st, tid, 3) is None
+    assert mandate(tid, 3, "code", []) == "stopped"
+    assert fails == [(tid, "остановлена")] and sent == []        # кнопку владельцу не слали
+
+
+def test_public_approved_project_text_is_not_closed_but_private_words_are(tmp_path, monkeypatch):
+    """P-002: код повторяет фразы текста проекта («масса круглой трубы…») — у утверждённого открытого
+    проекта это не «текст сообщения владельца»; закрытые слова и прочие сообщения владельца — как раньше."""
+    w = _tick_world(tmp_path, monkeypatch, owner_text=ORDER_LONG)
+    from core import launch, privacy, projects, settings as S
+    st, pid = w.st, w.pid
+    tid, _ = st.create_task_limited("задача проекта", 50)
+    st.card_update(tid, project=pid, kind="code", text="Задача проекта: " + ORDER_LONG,
+                   owner_texts=["Проект: " + ORDER_LONG,      # само поручение среди недавних сообщений
+                                "Мой закрытый разговор о поставщике металла и ценах за прошлую неделю в городе"])
+    code = f'"""{ORDER_LONG}"""\nVALUE = 1\n'
+    # до утверждения проекта текст проекта закрыт
+    assert "текст сообщения владельца" in privacy.problems(code, launch._owner_texts(tid), S.PRIVATE_WORDS)
+    m = st.mandate_put(projects.project_scope(pid), "мандат проекта")
+    assert st.mandate_approve(m["id"], m["sha256"][:8], 1) == "ok"
+    st.project_update(pid, mandate_id=m["id"])
+    assert privacy.problems(code, launch._owner_texts(tid), S.PRIVATE_WORDS) == []
+    assert privacy.problems(code + "# Тестоев\n", launch._owner_texts(tid), S.PRIVATE_WORDS)
+    other = "# Мой закрытый разговор о поставщике металла и ценах за прошлую неделю в городе\n"
+    assert "текст сообщения владельца" in privacy.problems(other, launch._owner_texts(tid), S.PRIVATE_WORDS)
+    st.project_update(pid, visibility="private")                  # закрытый проект — текст проекта закрыт
+    assert "текст сообщения владельца" in privacy.problems(code, launch._owner_texts(tid), S.PRIVATE_WORDS)
+
+
+ORDER_LONG = ("справочник металлопроката в песочнице. Этап 1 — модули расчёта веса листа, круглой трубы, "
+              "профильной трубы, уголка — каждый с тестами. Этап 2 — общая таблица по всем видам и сводный отчёт.")
+
+
+def test_live_project_code_repeats_project_text_in_open_sandbox(env):
+    """Живой сценарий P-002: задачи открытого проекта пишут код с фразами из текста проекта — проект идёт
+    без замечаний «текст сообщения владельца», без кнопок и блокеров."""
+    def exec_fn(job, tree):
+        t = job["task_id"]
+        tree[f"sandbox/mod_{t}.py"] = f'"""{ORDER_LONG}"""\nVALUE = 1\n'
+        tree[f"strong-report/{t}.json"] = L.report(t)
+    start_project(env, text="Проект: " + ORDER_LONG)
+    L.W.exec_fn = exec_fn
+    try:
+        L.W.wait_sent("этап 1 «модули расчёта веса» готов ✅", timeout=300)
+    except AssertionError:          # причина в выводе теста: замечания доработок
+        print("ЖУРНАЛ", env["rows"]("SELECT task_id, phase, data FROM task_log WHERE phase IN "
+                                    "('доработка','не сдано','ошибка')"))
+        raise
+    texts = L.W.texts()
+    assert not any("текст сообщения владельца" in t for t in texts)
+    assert not any("Запустить исполнителя?" in t for t in texts) and not any("блокер" in t for t in texts[4:])
+    remarks = env["rows"]("SELECT data FROM task_log WHERE phase='доработка'")
+    assert not any("текст сообщения владельца" in r[0] for r in remarks)
