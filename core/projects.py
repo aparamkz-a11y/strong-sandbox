@@ -444,6 +444,35 @@ def step_project_plan(pid: str) -> dict:
     return ctx().store.project(pid)["plan"]
 
 
+def halted(pid: str) -> bool:
+    """«СТОП» (общий) или «стоп <проект>»: в GitHub по проекту ничего не пишется (ветки, вливания, PR этапа).
+    Читается из базы в момент проверки — непосредственно перед каждой записью."""
+    p = ctx().store.project(pid) or {}
+    return ctx().is_stopped() or p.get("status") == "остановлен"
+
+
+@DBOS.step()
+def step_halted(pid: str) -> bool:
+    return halted(pid)
+
+
+def wait_go(pid: str) -> bool:
+    """Ждать /go или «продолжить <проект>». False — проект закрыт."""
+    while True:
+        if not step_halted(pid):
+            return True
+        if step_project_status(pid) in ("отменён", "готов", "ошибка", "истекло"):
+            return False
+        DBOS.recv("wake", timeout_seconds=S.PROJECT_POLL_SEC)
+
+
+def _clean(st, pid: str, text: str, neutral: str) -> str:
+    """Тексты для GitHub (коммиты слияния, PR этапа) — та же проверка, что тексты PR задач."""
+    from . import privacy
+    owner = [st.card(pid).get("text", "")]
+    return neutral if privacy.problems(text, owner, S.PRIVATE_WORDS) else text
+
+
 @DBOS.step()
 def step_stage_open(pid: str, no: int) -> dict:
     """Ветка этапа (от main или от ветки прошлого этапа — по образцу продолжения задачи) и его задачи."""
@@ -451,11 +480,16 @@ def step_stage_open(pid: str, no: int) -> dict:
     p = st.project(pid)
     stg = next(x for x in p["plan"]["stages"] if x["no"] == no)
     if not st.stage(pid, no):
+        if halted(pid):
+            return {"ok": False, "stopped": True}
         gitops.fetch()
         prev = st.stage(pid, no - 1) if no > 1 else None
         base = prev["head_sha"] if prev else gitops.rev("origin/main")
         branch = gitops.stage_branch(pid, no)
-        head = gitops.stage_create(branch, base)
+        try:
+            head = gitops.stage_create(branch, base, may_push=lambda: not halted(pid))
+        except gitops.Halted:
+            return {"ok": False, "stopped": True}
         st.stage_put(pid, no, stg["title"], branch, base)
         if head != base:
             st.stage_update(pid, no, head_sha=head)
@@ -508,9 +542,16 @@ def step_tick(pid: str, no: int) -> dict:
     for t in [x for x in tasks if x["status"] == "идёт"]:
         status = (st.task(t["task_id"]) or {}).get("status")
         if status == "сдана":
+            if stopped:                 # «СТОП»: вливание в ветку этапа ждёт /go или «продолжить»
+                continue
             card = st.card(t["task_id"])
-            res, val = gitops.stage_merge(stage["branch"], stage["head_sha"], card["pushed_sha"],
-                                          f"{pid} {t['key']}: {t['title'][:80]} ({t['task_id']})", int(time.time()))
+            msg = _clean(st, pid, f"{pid} {t['key']}: {t['title'][:80]} ({t['task_id']})",
+                         f"{pid} задача {t['key']} ({t['task_id']})")
+            res, val = gitops.stage_merge(stage["branch"], stage["head_sha"], card["pushed_sha"], msg,
+                                          int(time.time()), may_push=lambda: not halted(pid))
+            if res == "stopped":
+                stopped = True
+                continue
             if res == "ok":
                 stage["head_sha"] = val
                 st.stage_update(pid, no, head_sha=val)
@@ -550,7 +591,7 @@ def step_tick(pid: str, no: int) -> dict:
         out["say"].append(blocker_text(st, p, blockers))
         return out
     mine = [t for t in tasks if t["stage_no"] == no and t["status"] != "переписана"]
-    if mine and all(t["status"] == "принята" for t in mine):
+    if mine and all(t["status"] == "принята" for t in mine) and not stopped:
         out["state"] = "all_accepted"
         return out
     if stopped:
@@ -659,8 +700,13 @@ def step_stage_pr(pid: str, no: int) -> str:
     body = "\n".join([f"Этап {no} проекта {pid}: {stage['title']}", "", "Задачи этапа:"]
                      + [f"- {t['key']} {t['title']}" for t in tasks]
                      + ["", "Вливает только владелец (STRONG MERGE)."])
+    title = _clean(st, pid, f"{pid} этап {no}: {stage['title'][:80]}", f"{pid} этап {no}")
+    body = _clean(st, pid, body, f"Этап {no} проекта {pid}. Задач: {len(tasks)}. "
+                                 "Вливает только владелец (STRONG MERGE).")
+    if halted(pid):                     # «СТОП» — PR этапа не создаётся до /go или «продолжить»
+        return ""
     gh = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API)
-    url = gh.create_pr(stage["branch"], "main", f"{pid} этап {no}: {stage['title'][:80]}", body)
+    url = gh.create_pr(stage["branch"], "main", title, body)
     st.stage_update(pid, no, pr_url=url)
     return url
 
@@ -711,6 +757,8 @@ def stage_finish(pid: str, no: int, rnd: int) -> str:
     """Все задачи этапа приняты: PR этапа, проверки на вершине ветки этапа, оба архитектора по этапу целиком."""
     from . import launch
     pr = step_stage_pr(pid, no)
+    if not pr:
+        return "stopped"
     inp = step_stage_input(pid, no)
     ci = launch.wait_ci(pid, inp["head"])
     if ci == "stopped":
@@ -770,6 +818,10 @@ def run_stage(pid: str, no: int) -> str:
                 if not wait_unblocked(pid):
                     return "blocked"
                 continue
+            if r == "stopped":          # «СТОП» до PR этапа или во время проверок — ждём /go или «продолжить»
+                if not wait_go(pid):
+                    return "cancelled"
+                continue
             return r
         DBOS.recv("wake", timeout_seconds=S.PROJECT_POLL_SEC)
 
@@ -816,7 +868,9 @@ def run_stages(pid: str) -> str:
     for stg in plan["stages"]:
         if stg["no"] > 1:
             step_ask_limit(pid, stg["no"])
-        step_stage_open(pid, stg["no"])
+        while not step_stage_open(pid, stg["no"]).get("ok"):      # «СТОП»: ветку этапа не создаём
+            if not wait_go(pid):
+                return "cancelled"
         r = run_stage(pid, stg["no"])
         if r != "done":
             return r

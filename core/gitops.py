@@ -278,20 +278,28 @@ def _stage_ref(branch: str) -> str:
     return f"refs/heads/{branch}"
 
 
-def stage_create(branch: str, base_sha: str) -> str:
-    """Ветка этапа от base_sha (main или ветка прошлого этапа). Уже есть — не трогаем (история не переписывается)."""
+class Halted(Exception):
+    """«СТОП» (общий или проекта) — запись в GitHub не делается."""
+
+
+def stage_create(branch: str, base_sha: str, may_push=lambda: True) -> str:
+    """Ветка этапа от base_sha (main или ветка прошлого этапа). Уже есть — не трогаем (история не переписывается).
+    may_push() проверяется непосредственно перед push: False — Halted, в GitHub ничего не пишется."""
     ref = _stage_ref(branch)
     current = remote_sha(branch)
     if current:
         return current
+    if not may_push():
+        raise Halted(branch)
     git("push", "-q", f"--force-with-lease={ref}:", "origin", f"{base_sha}:{ref}", repo=repo(), timeout=180)
     return base_sha
 
 
-def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when: int) -> tuple[str, str]:
+def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when: int,
+                may_push=lambda: True) -> tuple[str, str]:
     """Принятая задача — в ветку этапа: слияние без рабочей копии (merge-tree), коммит с двумя родителями,
     push только поверх ожидаемой вершины (без перезаписи истории). («ok», sha) | («conflict», файлы) |
-    («moved», вершина) — ветку этапа кто-то сдвинул."""
+    («moved», вершина) — ветку этапа кто-то сдвинул; («stopped», "») — «СТОП» перед push, ничего не записано."""
     ref = _stage_ref(branch)
     d = repo()
     current = remote_sha(branch)
@@ -308,6 +316,8 @@ def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when
     tree = lines[0].strip()
     env = dict(AUTHOR, GIT_AUTHOR_DATE=f"{when} +0500", GIT_COMMITTER_DATE=f"{when} +0500")
     commit = git("commit-tree", tree, "-p", expect_head, "-p", task_sha, "-m", message, repo=d, env=env).decode().strip()
+    if not may_push():
+        return "stopped", ""
     git("push", "-q", f"--force-with-lease={ref}:{expect_head}", "origin", f"{commit}:{ref}", repo=d, timeout=180)
     return "ok", commit
 

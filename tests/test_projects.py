@@ -374,3 +374,115 @@ def test_tasks_started_before_update_keep_old_step_order(tmp_path):
     assert st.mark_flow_v2() == 2 and st.mark_flow_v2() == 2      # один раз
     new, _ = st.create_task_limited("новая", 50)
     assert not st.flow_v2(old) and st.flow_v2(new)
+
+
+def _tick_world(tmp_path, monkeypatch, owner_text="Проект: справочник"):
+    """step_tick без DBOS: настоящая база, поддельный git — для проверки «СТОП» и закрытых слов."""
+    from types import SimpleNamespace
+    from core import gitops, launch, projects, settings as S
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    flags = {"stopped": False}
+    monkeypatch.setattr(launch, "ctx", SimpleNamespace(store=st, tg=None, owner_chat=lambda: None,
+                                                       is_stopped=lambda: flags["stopped"],
+                                                       event=lambda *a, **k: None))
+    pid = st.project_create("справочник", "цель", S.REPO or "o/r", "public", "t")
+    st.card_update(pid, text=owner_text)
+    st.project_update(pid, status="идёт", stage_no=1, plan={"stages": [{"no": 1, "title": "модули", "tasks": []}]},
+                      budget={"tasks_per_day": 15, "fires_per_day": 40, "arch_per_day": 150, "claude_share": 20})
+    st.stage_put(pid, 1, "модули", "stage/p-001-1", "a" * 40)
+    st.stage_update(pid, 1, head_sha="a" * 40)
+    st.ptask_add(pid, 1, "1.1", "лист Тестоев", "текст", [], ["тесты"], "план проекта", "plan")
+    tid, _ = st.create_task_limited("задача", 50)
+    st.ptask_update(pid, "1.1", status="идёт", task_id=tid)
+    st.card_update(tid, project=pid, pushed_sha="b" * 40)
+    st.update_task(tid, status="сдана")
+    merges = []
+    pushes = {"allow": True}
+
+    def fake_merge(branch, expect, sha, message, when, may_push=lambda: True):
+        if not may_push():
+            return "stopped", ""
+        merges.append({"branch": branch, "message": message})
+        return "ok", "c" * 40
+    monkeypatch.setattr(gitops, "stage_merge", fake_merge)
+    monkeypatch.setattr(gitops, "fetch", lambda: None)
+    monkeypatch.setattr(S, "PRIVATE_WORDS", ["Тестоев"])
+    tick = getattr(projects.step_tick, "__wrapped__", projects.step_tick)
+    return SimpleNamespace(st=st, pid=pid, tid=tid, flags=flags, merges=merges, tick=lambda: tick(pid, 1),
+                           projects=projects, pushes=pushes)
+
+
+def test_stop_holds_stage_merge_until_go(tmp_path, monkeypatch):
+    """Замечание 1: «стоп» (общий и проекта), пока задача «сдана», — ветка этапа не меняется до /go."""
+    w = _tick_world(tmp_path, monkeypatch)
+    w.flags["stopped"] = True                                     # общий «стоп»
+    assert w.tick()["state"] == "stopped" and w.merges == []
+    assert w.st.ptasks(w.pid)[0]["status"] == "идёт"              # ждёт вливания, не потеряна
+    w.flags["stopped"] = False
+    w.st.project_update(w.pid, status="остановлен")             # «стоп справочник»
+    assert w.tick()["state"] == "stopped" and w.merges == []
+    w.st.project_update(w.pid, status="идёт")                   # «продолжить справочник» / /go
+    out = w.tick()
+    assert len(w.merges) == 1 and w.st.ptasks(w.pid)[0]["status"] == "принята"
+    assert out["state"] == "all_accepted"
+
+
+def test_stop_right_before_push_writes_nothing(tmp_path, monkeypatch):
+    """«СТОП» пришёл во время хода (после начала, до push): проверка непосредственно перед push."""
+    w = _tick_world(tmp_path, monkeypatch)
+    from core import gitops
+    real = gitops.stage_merge
+
+    def merge_then_stop(*a, may_push=lambda: True, **k):
+        w.flags["stopped"] = True                               # «СТОП» между слиянием и push
+        return real(*a, may_push=may_push, **k)
+    monkeypatch.setattr(gitops, "stage_merge", merge_then_stop)
+    assert w.tick()["state"] == "stopped" and w.merges == []
+    assert w.st.ptasks(w.pid)[0]["status"] == "идёт"
+
+
+def test_stage_texts_pass_private_words_check(tmp_path, monkeypatch):
+    """Замечание 2: коммит слияния и PR этапа — та же проверка, что тексты PR задач; найдено — нейтрально."""
+    w = _tick_world(tmp_path, monkeypatch)
+    w.tick()
+    assert w.merges[0]["message"] == f"{w.pid} задача 1.1 ({w.tid})"
+    assert "Тестоев" not in w.merges[0]["message"]
+    from core import gitops
+    made = []
+
+    class GH:
+        def __init__(self, *a):
+            pass
+
+        def create_pr(self, head, base, title, body):
+            made.append((head, base, title, body))
+            return "https://example.invalid/pr/1"
+    monkeypatch.setattr(gitops, "GitHub", GH)
+    w.st.stage_update(w.pid, 1, title="модули Тестоев")
+    pr = getattr(w.projects.step_stage_pr, "__wrapped__", w.projects.step_stage_pr)
+    w.flags["stopped"] = True
+    assert pr(w.pid, 1) == "" and made == []                     # «СТОП» — PR этапа не создаётся
+    w.flags["stopped"] = False
+    assert pr(w.pid, 1)
+    head, base, title, body = made[0]
+    assert (head, base) == ("stage/p-001-1", "main") and title == f"{w.pid} этап 1"
+    assert "Тестоев" not in title + body and "STRONG MERGE" in body
+
+
+def test_stop_before_stage_branch_is_created(tmp_path, monkeypatch):
+    """«СТОП» — ветка нового этапа не создаётся; после /go — создаётся."""
+    w = _tick_world(tmp_path, monkeypatch)
+    from core import gitops
+    made = []
+    monkeypatch.setattr(gitops, "rev", lambda r: "d" * 40)
+    monkeypatch.setattr(gitops, "stage_create", lambda b, base, may_push=lambda: True:
+                        (_ for _ in ()).throw(gitops.Halted(b)) if not may_push() else made.append(b) or base)
+    w.st.project_update(w.pid, plan={"stages": [{"no": 1, "title": "м", "tasks": []},
+                                                {"no": 2, "title": "т", "tasks": []}]})
+    w.st.stage_update(w.pid, 1, status="готов")
+    open_ = getattr(w.projects.step_stage_open, "__wrapped__", w.projects.step_stage_open)
+    w.flags["stopped"] = True
+    assert open_(w.pid, 2) == {"ok": False, "stopped": True} and made == [] and not w.st.stage(w.pid, 2)
+    w.flags["stopped"] = False
+    assert open_(w.pid, 2) == {"ok": True} and made == ["stage/p-001-2"]
