@@ -131,3 +131,14 @@ def read_secret_file(path: Path) -> str:
         return path.read_text().strip()
     except FileNotFoundError:
         return ""
+
+# ---------------------------------------------------------------- ПРОЕКТНЫЙ РЕЖИМ
+PROJECT_SLOTS = _int("STRONG_PROJECT_SLOTS", 3)                    # задач проекта одновременно (слоты исполнителей)
+PROJECT_MAX_TASKS_PER_DAY = _int("STRONG_PROJECT_MAX_TASKS_PER_DAY", 15)   # внутри общих потолков
+PROJECT_MAX_FIRES_PER_DAY = _int("STRONG_PROJECT_MAX_FIRES_PER_DAY", 40)
+PROJECT_MAX_ARCH_PER_DAY = _int("STRONG_PROJECT_MAX_ARCH_PER_DAY", 150)
+PROJECT_CLAUDE_SHARE = _int("STRONG_PROJECT_CLAUDE_SHARE", 20)     # % недели Claude на проект по умолчанию
+PROJECT_POLL_SEC = _int("STRONG_PROJECT_POLL_SEC", 20)
+STAGE_REVIEW_ROUNDS = 2
+STAGE_PREFIX = "stage/"                                            # ветки этапов; ядро не пишет в main никогда
+

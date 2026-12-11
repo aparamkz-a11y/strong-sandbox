@@ -828,3 +828,27 @@ class Store:
         cols = ", ".join(f"{k}=?" for k in fields)
         self._x(f"UPDATE orders SET {cols} WHERE id=?", (*fields.values(), oid))
 
+    def stop_project(self, pid: str) -> list[str]:
+        """«Стоп <проект>» одной транзакцией: проект — «остановлен», его незавершённые задачи — «остановлена».
+        Остальные задачи и проекты не затрагиваются."""
+        marks = ",".join("?" * len(FINAL))
+        with self.tx() as c:
+            c.execute("UPDATE projects SET status='остановлен', updated_at=? WHERE id=?", (int(time.time()), pid))
+            mine = [r[0] for r in c.execute("SELECT task_id FROM project_tasks WHERE project_id=? AND task_id IS NOT NULL",
+                                            (pid,))]
+            mine += [r[0] for r in c.execute("SELECT task_id FROM cards WHERE json_extract(data,'$.project')=?",
+                                             (pid,))]
+            ids = sorted({t for t in mine if t and c.execute(
+                f"SELECT 1 FROM tasks WHERE id=? AND status NOT IN ({marks})", (t, *FINAL)).fetchone()})
+            for t in ids:
+                c.execute("UPDATE tasks SET status='остановлена', updated_at=? WHERE id=?", (int(time.time()), t))
+            self._bump_rev(c)
+            return ids
+
+    def find_project(self, name: str, statuses: tuple) -> dict | None:
+        n = " ".join((name or "").lower().split())
+        for p in self.projects(statuses):
+            if n in (p["id"].lower(), " ".join(p["name"].lower().split())):
+                return p
+        return None
+

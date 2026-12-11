@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 from dbos import DBOS, SetWorkflowID
 
-from . import gitops, privacy, prompts, roles, schemas, settings as S
+from . import gitops, privacy, projects, prompts, roles, schemas, settings as S
 
 log = logging.getLogger("strong.launch")
 ROLE_POLL_SEC = max(1, int(__import__("os").environ.get("STRONG_ROLE_POLL_SEC", "3")))
@@ -69,8 +69,14 @@ def step_fail(task_id: str, status: str, text: str) -> None:
     if (ctx.store.task(task_id) or {}).get("status") not in ctx_final():
         phase(task_id, status, reason=text[:300])
     chat = ctx.owner_chat()
-    if chat:
+    if chat and not quiet(task_id):
         ctx.tg.send(chat, text)
+
+
+def quiet(task_id: str) -> bool:
+    """Задача проекта: владельцу о ней не пишут — итог разбирает планировщик проекта (вливание, переделка,
+    блокер); владельцу — только готовый этап, блокер, деньги и доступы, противоречия и сводка."""
+    return bool(ctx.store.card(task_id).get("project"))
 
 
 # ================================================================ запуск ролей (повторяемые шаги)
@@ -126,6 +132,15 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
+    elif role in ("gpt", "claude") and purpose in projects.ARCH_PURPOSES:
+        gitops.fetch()
+        text, kind, snap_sha = projects.arch_prompt(task_id, purpose, spec)
+        job.update(kind="codex" if role == "gpt" else "claude-arch", schema=schemas.SCHEMAS[kind],
+                   model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
+                   timeout=S.ARCH_TIMEOUT_SEC)
+        files["prompt.txt"] = text.encode()
+        if snap_sha:
+            files["snapshot.tar"] = gitops.archive(snap_sha)
     elif role in ("gpt", "claude"):
         gitops.fetch()
         snap_sha = _snapshot_base(task_id, card, spec)
@@ -404,7 +419,13 @@ def step_role_start(task_id: str, job_id: str, slots: list, spec: dict) -> dict:
     else:
         if spec["role"] in ("gpt", "claude"):
             card = st.card(task_id)
-            if card.get("arch_calls", 0) >= S.MAX_ARCH_CALLS_PER_TASK:
+            pid = task_id if task_id.startswith("P-") else card.get("project")
+            if pid and not st.take(f"p:{pid}:arch", S.PROJECT_MAX_ARCH_PER_DAY):
+                return {"status": "budget", "why": f"суточный потолок обращений к архитекторам проекта {pid} "
+                                                  f"({S.PROJECT_MAX_ARCH_PER_DAY})"}
+            if task_id.startswith("P-"):
+                pass                                # проект: потолок на задачу не применяется, есть потолок проекта
+            elif card.get("arch_calls", 0) >= S.MAX_ARCH_CALLS_PER_TASK:
                 return {"status": "budget", "why": f"потолок обращений к архитекторам на задачу "
                                                   f"({S.MAX_ARCH_CALLS_PER_TASK})"}
             if not st.take("arch_calls", S.MAX_ARCH_CALLS_PER_DAY):
@@ -445,6 +466,8 @@ def step_role_poll(task_id: str, job_id: str, slot: str) -> dict:
                denials=(out.get("denials") or [])[:20])
         st.card_append(task_id, "usage_log", {"job": job_id, "model": out.get("model"), "usage": usage,
                                               "seconds": out.get("seconds")})
+        pid = task_id if task_id.startswith("P-") else st.card(task_id).get("project")
+        projects.add_claude_tokens(st, pid, usage, out.get("model"))
         return {"state": "done", "out": {k: out.get(k) for k in
                                          ("ok", "error", "error_text", "result", "structured", "model",
                                           "reset_at", "finished", "seconds")}}
@@ -575,7 +598,7 @@ def step_parse(task_id: str, kind: str, out: dict, label: str) -> dict:
 
 def arch(task_id: str, who: str, purpose: str, n: int, spec_extra: dict) -> dict | str:
     """Вызов архитектора с проверкой ответа по схеме: при сбое — 1 повтор, затем ошибка задачи."""
-    kind = {"plan": "plan", "review": "review", "verdict": "verdict"}[purpose]
+    kind = {"plan": "plan", "review": "review", "verdict": "verdict", **projects.ARCH_PURPOSES}[purpose]
     last = ""
     for attempt in (1, 2):
         spec = dict(spec_extra, role=who, purpose=purpose, n=n)
@@ -603,6 +626,8 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
     st = ctx.store
     kind = plan.get("kind") or "code"
     attached = st.task_files(task_id)
+    if st.card(task_id).get("project") and kind != "code":
+        return {"ok": False, "why": "задача проекта — изменение в хранилище проекта (вид «код»)"}
     if kind == "work":
         return fix_work_plan(task_id, plan, attached)
     if attached:
@@ -612,7 +637,16 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
     gitops.fetch()
     ct = plan.get("continues_task") or ""
     pr_base = "main"
-    if ct:
+    card = st.card(task_id)
+    if card.get("stage_branch"):
+        # задача проекта: от вершины ветки этапа, PR — в ветку этапа; продолжение задач не нужно
+        ct = ""
+        pr_base = card["stage_branch"]
+        sha = gitops.remote_sha(pr_base)
+        if not sha:
+            return {"ok": False, "why": f"ветки этапа {pr_base} нет на GitHub"}
+        base = gitops.rev(f"origin/{pr_base}")
+    elif ct:
         prev = st.task(ct)
         prev_card = st.card(ct)
         branch = gitops.branch_name(ct)
@@ -675,7 +709,7 @@ def step_split(task_id: str, plan: dict, review: dict) -> None:
              [f"— {e}" for e in review.get("edits", [])[:3]]
     phase(task_id, "расхождение")
     chat = ctx.owner_chat()
-    if chat:
+    if chat and not quiet(task_id):
         ctx.tg.send(chat, f"{task_id}: архитекторы не сошлись за {S.COUNCIL_ROUNDS} раунда.\n\nGPT:\n"
                           + "\n".join(x[:200] for x in gpt[:3]) + "\n\nClaude:\n" + "\n".join(x[:200] for x in claude)
                           + "\n\nИсполнитель не запускался. Уточните задачу и поставьте её заново.")
@@ -873,6 +907,14 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
     result_path = roles.results_dir() / f"{job_id}.tar"
     if not result_path.exists():
         return {"kind": "refused", "remarks": ["исполнитель не вернул рабочую копию"]}
+    if card.get("project"):          # проект: вид хранилища по API — как в мандате проекта, иначе не отправляем
+        proj = st.project(card["project"]) or {}
+        vis = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API).visibility()
+        if proj.get("repo") != S.REPO or vis != proj.get("visibility"):
+            st.log(task_id, "отправка запрещена", why="вид хранилища", repo=S.REPO, visibility=vis,
+                   mandate=proj.get("visibility"))
+            return {"kind": "error", "why": f"хранилище {S.REPO} — {vis}, а в мандате проекта — "
+                                           f"{proj.get('visibility')}: отправка запрещена"}
     base_sha = card[f"exec_base_{gen}"]
     base = gitops.read_tar(gitops.archive(base_sha))
     result = gitops.read_tar(result_path.read_bytes())
@@ -981,6 +1023,10 @@ def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
     card = st.card_update(task_id, accepted=True, verdicts=verdicts, result_summary=card_report.get("summary", ""))
     phase(task_id, "сдана", pr=card.get("pr"))
     chat = ctx.owner_chat()
+    if card.get("project"):
+        from . import projects
+        projects.wake(card["project"])
+        return
     if chat:
         ctx.tg.send(chat, "\n".join([
             f"{task_id} готово ✅",

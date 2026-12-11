@@ -53,7 +53,47 @@ VERDICT = _obj({                    # проверка результата
 
 REPORT_KEYS = ("task_id", "status", "summary", "files", "tests")
 
-SCHEMAS = {"plan": PLAN, "review": REVIEW, "verdict": VERDICT}
+# ---------------------------------------------------------------- ПРОЕКТНЫЙ РЕЖИМ
+PTASK = _obj({                      # задача проекта
+    "key": {"type": "string", "maxLength": 12},          # «1.2»: этап.номер
+    "title": {"type": "string", "maxLength": 160},
+    "text": {"type": "string", "maxLength": 1500},       # поручение исполнителю — как задача владельца
+    "deps": _arr(8),                                      # ключи задач, после которых можно начинать
+    "criteria": _arr(8),                                  # критерии приёмки, проверяемые
+})
+
+PROJECT_PLAN = _obj({               # план проекта (GPT пишет, Claude согласует)
+    "name": {"type": "string", "maxLength": 40},          # короткое имя: «стоп <имя>»
+    "goal": {"type": "string", "maxLength": 600},
+    "done": _arr(8),                                      # критерий готовности проекта
+    "stages": {"type": "array", "maxItems": 8, "items": _obj({
+        "no": {"type": "integer"},
+        "title": {"type": "string", "maxLength": 160},
+        "goal": {"type": "string", "maxLength": 400},
+        "tasks": {"type": "array", "maxItems": 12, "items": PTASK},
+    })},
+    "keep_out": _arr(12),
+    "risks": _arr(10),
+    "cost_estimate": {"type": "string", "maxLength": 300},
+    "owner_questions": _arr(5),
+})
+
+REWRITE = _obj({                    # совет переделывает непринятую задачу один раз: делит или переписывает
+    "tasks": {"type": "array", "maxItems": 4, "items": PTASK},
+    "why": {"type": "string", "maxLength": 400},
+})
+
+TRIAGE = _obj({                     # новое поручение владельца против задач проектов
+    "verdict": {"type": "string", "enum": ["новое", "дубль", "противоречие", "вне проектов"]},
+    "project": {"type": "string", "maxLength": 10},       # «P-001» или пусто
+    "task_key": {"type": "string", "maxLength": 12},      # совпавшая / противоречащая задача или пусто
+    "question": {"type": "string", "maxLength": 400},     # для противоречия: один вопрос владельцу
+    "options": _arr(4),
+    "stage_no": {"type": "integer"},                      # для нового: этап, куда добавить (0 — текущий)
+})
+
+SCHEMAS = {"plan": PLAN, "review": REVIEW, "verdict": VERDICT, "project_plan": PROJECT_PLAN,
+           "rewrite": REWRITE, "triage": TRIAGE}
 
 
 class SchemaError(ValueError):
@@ -92,6 +132,9 @@ def _check(value, schema: dict, path: str) -> None:
     elif t == "boolean":
         if not isinstance(value, bool):
             raise SchemaError(f"{path}: нужно да/нет")
+    elif t == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise SchemaError(f"{path}: нужно целое число")
 
 
 def parse(kind: str, raw) -> dict:

@@ -76,7 +76,8 @@ def repo() -> Path:
 def fetch() -> None:
     git("fetch", "-q", "--prune", "--no-tags", "origin",
         "+refs/heads/main:refs/remotes/origin/main",
-        f"+refs/heads/{BRANCH_PREFIX}T-*:refs/remotes/origin/{BRANCH_PREFIX}T-*", repo=repo(), timeout=300)
+        f"+refs/heads/{BRANCH_PREFIX}T-*:refs/remotes/origin/{BRANCH_PREFIX}T-*",
+        f"+refs/heads/{S.STAGE_PREFIX}*:refs/remotes/origin/{S.STAGE_PREFIX}*", repo=repo(), timeout=300)
 
 
 # Ветки задач ЗАПУСК-1 — в своём пространстве имён: номера задач в базе запуска начинаются с T-0001
@@ -265,6 +266,52 @@ def commit_and_push(task_id: str, base_sha: str, ch: Changes, message: str, when
     return commit
 
 
+# ---------------------------------------------------------------- ветки этапов проекта
+def stage_branch(pid: str, no: int) -> str:
+    return f"{S.STAGE_PREFIX}{pid.lower()}-{no}"
+
+
+def _stage_ref(branch: str) -> str:
+    """Ядро пишет в ветку этапа только так: имя stage/…, никогда main. Проверка кодом перед каждым push."""
+    if not branch.startswith(S.STAGE_PREFIX) or branch in ("main", "master") or ".." in branch:
+        raise GitError(f"запись в ветку {branch} ядру не разрешена")
+    return f"refs/heads/{branch}"
+
+
+def stage_create(branch: str, base_sha: str) -> str:
+    """Ветка этапа от base_sha (main или ветка прошлого этапа). Уже есть — не трогаем (история не переписывается)."""
+    ref = _stage_ref(branch)
+    current = remote_sha(branch)
+    if current:
+        return current
+    git("push", "-q", f"--force-with-lease={ref}:", "origin", f"{base_sha}:{ref}", repo=repo(), timeout=180)
+    return base_sha
+
+
+def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when: int) -> tuple[str, str]:
+    """Принятая задача — в ветку этапа: слияние без рабочей копии (merge-tree), коммит с двумя родителями,
+    push только поверх ожидаемой вершины (без перезаписи истории). («ok», sha) | («conflict», файлы) |
+    («moved», вершина) — ветку этапа кто-то сдвинул."""
+    ref = _stage_ref(branch)
+    d = repo()
+    current = remote_sha(branch)
+    if current != expect_head:
+        return "moved", current or ""
+    fetch()
+    r = subprocess.run(["git", "-C", str(d), "merge-tree", "--write-tree", "--no-messages", "--name-only",
+                        expect_head, task_sha], capture_output=True, timeout=120, env=dict(os.environ))
+    lines = r.stdout.decode(errors="replace").split("\n")
+    if r.returncode == 1:
+        return "conflict", ", ".join(x for x in lines[1:] if x.strip())[:500]
+    if r.returncode != 0:
+        raise GitError(f"git merge-tree: {_head_tail(r.stderr.decode(errors='replace'))}")
+    tree = lines[0].strip()
+    env = dict(AUTHOR, GIT_AUTHOR_DATE=f"{when} +0500", GIT_COMMITTER_DATE=f"{when} +0500")
+    commit = git("commit-tree", tree, "-p", expect_head, "-p", task_sha, "-m", message, repo=d, env=env).decode().strip()
+    git("push", "-q", f"--force-with-lease={ref}:{expect_head}", "origin", f"{commit}:{ref}", repo=d, timeout=180)
+    return "ok", commit
+
+
 def diff_text(base_sha: str, head_sha: str, limit: int = 60_000) -> str:
     out = git("diff", "--no-color", "--no-ext-diff", base_sha, head_sha, repo=repo()).decode(errors="replace")
     return out if len(out) <= limit else out[:limit] + "\n…[дифф обрезан]"
@@ -292,6 +339,17 @@ class GitHub:
                           json={"head": head, "base": base, "title": title, "body": body})
         r.raise_for_status()
         return r.json()["html_url"]
+
+    def visibility(self) -> str:
+        """private | public | unknown — вид хранилища по API (сверяется с мандатом перед каждой отправкой)."""
+        try:
+            r = requests.get(f"{self.api}/repos/{self.repo}", headers=self.h, timeout=30)
+            if r.status_code != 200:
+                return "unknown"
+            v = r.json().get("private")
+            return "private" if v is True else "public" if v is False else "unknown"
+        except (requests.RequestException, ValueError):
+            return "unknown"
 
     def checks(self, sha: str) -> str:
         """pending | success | failure | none. Сначала с ключом ядра; если у ключа нет права

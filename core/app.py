@@ -144,6 +144,8 @@ def route(text: str) -> tuple[str, str]:
             m = rx.match(" ".join(t.split()))
             if m:
                 return kind, f"{m.group(2).upper()} {m.group(3) or ''}".strip()
+    if S.LAUNCH and projects.is_project_order(t):
+        return "task", t                           # «Проект: …» — общая задача владельца (проект)
     for prefix in ("/task ", "/задача ", "задача:"):
         if low.startswith(prefix):
             return "task", t[len(prefix):].strip()
@@ -357,7 +359,13 @@ def step_hermes(update_id: int, user_text: str) -> dict:
 @DBOS.step()
 def step_new_task(text: str, key: str | None = None, turn_id: int | None = None, allow_new: bool = True) -> dict:
     """key — ключ идемпотентности. Шаг может выполниться второй раз (ядро упало после записи задачи,
-    но до записи итога шага): с тем же ключом вернётся прежняя задача, existing=True."""
+    но до записи итога шага): с тем же ключом вернётся прежняя задача, existing=True.
+    «Проект: …» — общая задача владельца: создаётся проект (P-…), а не задача."""
+    if S.LAUNCH and projects.is_project_order(text):
+        r = projects.step_new_project(text, "hermes" if turn_id else "telegram", key or "")
+        if not r["ok"]:
+            return {"ok": False, "why": "project", "reason": r["reason"]}
+        return {"ok": True, "task_id": r["project_id"], "existing": r["repeat"]}
     task_id, why = store.create_task_limited(text, S.MAX_TASKS_PER_DAY, key=key, turn_id=turn_id,
                                              allow_new=allow_new)
     if why == "stopped":
@@ -573,7 +581,14 @@ def handle_update(update_id: int) -> str:
         step_send(chat_id, launch.decide(task_id, "yes" if kind == "approve" else "no", h or None, update_id))
         return kind
     if kind in ("stop", "go"):
-        step_send(chat_id, mode_reply(kind, step_mode(update_id, kind)))
+        reply = mode_reply(kind, step_mode(update_id, kind))
+        if kind == "go" and S.LAUNCH:
+            resumed = projects.step_go_all_projects()
+            for pid in resumed:
+                projects.wake(pid)
+            if resumed:
+                reply += " Проекты продолжают с того же места: " + ", ".join(resumed) + "."
+        step_send(chat_id, reply)
         return kind
     if kind == "status":
         step_send(chat_id, step_status_text())
@@ -599,8 +614,29 @@ def handle_update(update_id: int) -> str:
             step_send(chat_id, created["reason"])
             return "limit"
         start_task(created["task_id"])
+        if created["task_id"].startswith("P-"):
+            step_send(chat_id, f"Проект {created['task_id']} принят. Архитекторы составляют план проекта — "
+                               "пришлю карточку проекта на утверждение.")
+            return "project"
         step_send(chat_id, f"Задача {created['task_id']} принята. Сообщу о каждом шаге здесь.")
         return "task"
+    if kind == "chat" and S.LAUNCH and text:
+        pc = step_project_command(text)
+        if pc and pc[0] == "pstop":
+            res = step_stop_project(pc[1])
+            cancel_task_flows(res["tasks"])
+            step_send(chat_id, f"Проект {pc[1]} остановлен за {res['seconds']} с: задач остановлено "
+                               f"{len(res['tasks'])}, слотов погашено {len(res['slots'])}. Остальные задачи и проекты "
+                               "не затронуты. Продолжить — «продолжить <имя проекта>» или /go.")
+            return "project_stop"
+        if pc and pc[0] == "pgo":
+            step_send(chat_id, projects.step_go_project(pc[1]))
+            projects.wake(pc[1])
+            return "project_go"
+        m = projects.LIMIT_RE.match(text)
+        if m:
+            step_send(chat_id, projects.step_limit_report(int(m.group(1))))
+            return "limit_pct"
     if not text:
         step_send(chat_id, "Голосовые сообщения на этапе А не обрабатываются. Напишите текстом.")
         return "voice"
@@ -615,6 +651,16 @@ def handle_update(update_id: int) -> str:
                        + (f" Модель вернётся примерно в {when} по Астане." if when else "")
                        + " Работают команды: «статус», «стоп», «продолжить», «задача: …».")
     return "fallback"
+
+
+@DBOS.step()
+def step_project_command(text: str):
+    return projects.project_command(store, text)
+
+
+@DBOS.step()
+def step_stop_project(pid: str) -> dict:
+    return projects.stop_project_now(pid)
 
 
 @DBOS.step()
@@ -749,6 +795,9 @@ def step_status_text() -> str:
 
 
 def start_task(task_id: str) -> None:
+    if S.LAUNCH and task_id.startswith("P-"):
+        projects.start_project(task_id)  # совет плана проекта → карточка проекта → этапы
+        return
     if S.LAUNCH:
         launch.start(task_id)          # совет → разрешение → исполнитель → проверка (ЗАПУСК-1)
         return
@@ -952,6 +1001,9 @@ class CoreAPI(BaseHTTPRequestHandler):
                     return self._reply(409, {"error": "действует СТОП; снимает его только владелец командой /go"})
                 return self._reply(429 if created["why"] == "limit" else 409, {"error": created["reason"]})
             start_task(created["task_id"])   # номер процесса = номер задачи: второй раз не запустится
+            if created["task_id"].startswith("P-") and not created["existing"]:
+                notify(f"Проект {created['task_id']} принят (поставил Стронг). Архитекторы составляют план "
+                       "проекта — пришлю карточку на утверждение.")
             # Подтверждение владельцу ядро соберёт из базы в конце хода (задачи с этим turn_id).
             return self._reply(200, {"task_id": created["task_id"], "existing": created["existing"]})
         if self.path == "/stop":

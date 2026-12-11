@@ -77,6 +77,13 @@ class World:
         self.errors: list[dict] = []          # ошибки ролей по очереди: {"error": "limit", ...}
         self.voice_text = "задача: сделай калькулятор"
         self.recalc = None          # пересчёт формул в разборе: функция(имя, байты) -> байты | str (ошибка)
+        # проектный режим: ответы архитекторов по целям проекта
+        self.project_plans: list = []
+        self.stage_verdicts = lambda who, n: ACCEPT
+        self.rewrites: list = []
+        self.triage = lambda order: {"verdict": "вне проектов", "project": "", "task_key": "", "question": "",
+                                     "options": [], "stage_no": 0}
+        self.private = False        # вид хранилища по API (GET /repos/…)
         self.prs: dict[str, dict] = {}
         self.checks = "success"
         self.tg_files: dict[str, bytes] = {}   # файлы владельца в «Telegram»: номер → содержимое
@@ -149,6 +156,26 @@ class World:
             err = self.errors.pop(0) if self.errors and kind != "voice" else None
         if err:
             return dict({"ok": False, "error_text": "лимит"}, **err), None
+        if kind in ("codex", "claude-arch") and any(f"-{p}" in jid for p in ("project_plan", "stage_verdict",
+                                                                             "rewrite", "triage", "project_review")):
+            who = "gpt" if kind == "codex" else "claude"
+            with self.lock:
+                if "-project_plan" in jid:
+                    r = self.project_plans.pop(0) if self.project_plans else None
+                elif "-project_review" in jid:
+                    r = self.reviews.pop(0) if self.reviews else AGREE
+                elif "-stage_verdict" in jid:
+                    r = self.stage_verdicts(who, int(jid.split("-stage_verdict")[1].split("-")[0]))
+                elif "-rewrite" in jid:
+                    r = self.rewrites.pop(0) if self.rewrites else None
+                else:
+                    r = self.triage(files["prompt.txt"].decode())
+            assert r is not None, f"нет ответа для {jid}"
+            if kind == "codex":
+                return {"ok": True, "result": json.dumps(r, ensure_ascii=False), "structured": None,
+                        "usage": {"input_tokens": 900, "output_tokens": 150}}, None
+            return {"ok": True, "result": "", "structured": r, "model": "claude-opus-test",
+                    "usage": {"input_tokens": 500, "output_tokens": 100}}, None
         if kind == "codex" and "-verdict" in jid:
             r = self.verdicts("gpt", int(jid.split("-verdict")[1].split("-")[0]))
             return {"ok": True, "result": r if isinstance(r, str) else json.dumps(r, ensure_ascii=False),
@@ -278,6 +305,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/pulls"):
             head = q.get("head", [""])[0].split(":", 1)[-1]
             return self._json(200, [{"html_url": W.prs[head]["url"]}] if head in W.prs else [])
+        if u.path.endswith(f"/repos/{REPO}"):
+            return self._json(200, {"full_name": REPO, "private": W.private})
         if "/check-runs" in u.path:
             return self._json(200, {"check_runs": [{"status": "completed",
                                                     "conclusion": W.checks}]})
