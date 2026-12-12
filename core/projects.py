@@ -56,8 +56,13 @@ def mandate_source(store, task_id: str, gen: int) -> str | None:
         if not p or not m or p.get("mandate_id") != m["id"] or p["status"] not in ("идёт", "блокер"):
             return None
         # открытое хранилище в проекте — только учебный проект, карточку которого владелец утвердил
-        # с пометкой «результат будет виден всем»; хранилище задачи — хранилище проекта
-        if card.get("kind") != "code" or p["repo"] != S.REPO:
+        # с пометкой «результат будет виден всем»; хранилище задачи — хранилище проекта. Закрытое хранилище
+        # (PR (2)) — из списка разрешённых и закрытое по списку и мандату: «код» тоже без кнопки (3.2)
+        from . import repos
+        r = repos.get(p["repo"])
+        if card.get("kind") != "code" or not r or r.read_only or r.visibility != p["visibility"]:
+            return None
+        if r.visibility == "public" and p["repo"] != S.REPO:
             return None
         return f"мандат проекта {pid} (версия {m['version']})"
     general = store.mandate_active(GENERAL)
@@ -141,8 +146,9 @@ PROJECT_RE = re.compile(r"^\s*(?:/проект|проект)\s*[:\-]\s*", re.I)
 ORDER_SOURCES = {"telegram", "hermes"}      # разъём «входящее поручение»: другие источники — после подключения
 ACTIVE = ("совет", "ждёт утверждения", "идёт", "пауза", "остановлен", "блокер")
 from .store import FINAL as FINAL_TASK  # noqa: E402  — закончившиеся задачи (не сдана, остановлена, …)
+IMPORT_PURPOSES = {"import_review": "import_review", "import_verdict": "import_verdict"}   # копия CRM (этап 0)
 ARCH_PURPOSES = {"project_plan": "project_plan", "project_review": "review", "stage_verdict": "verdict",
-                 "rewrite": "rewrite", "triage": "triage"}
+                 "rewrite": "rewrite", "triage": "triage", **IMPORT_PURPOSES}
 
 
 def is_project_order(text: str) -> bool:
@@ -165,13 +171,90 @@ def step_new_project(text: str, source: str, ref: str) -> dict:
         row = st._x("SELECT project_id FROM orders WHERE id=?", (oid,)).fetchone()
         if row and row[0]:
             return {"ok": True, "project_id": row[0], "repeat": True}
-    pid = st.project_create("проект", order, S.REPO, "public", f"{source}:{ref}")
+    repo, why = choose_repo(order)
+    if not repo:
+        st.order_update(oid, verdict="отказ: хранилище")
+        return {"ok": False, "reason": why}
+    pid = st.project_create("проект", order, repo.name, repo.visibility, f"{source}:{ref}")
     st.order_update(oid, verdict="проект", project_id=pid)
     st.card_update(pid, text=order, created=int(time.time()))
     st.log(pid, "проект создан", source=source)
     remember(st, pid, "поручение владельца", order[:600], f"владелец ({source})")
     ctx().event("project_created", project=pid, source=source)
     return {"ok": True, "project_id": pid, "repeat": False}
+
+
+OPEN_RE = re.compile(r"учебн|открыт|песочниц", re.I)
+
+
+def choose_repo(order: str):
+    """Хранилище проекта — кодом, из списка разрешённых (развилка 1 PR (2)). Коммерческий проект — только закрытое;
+    открытое (песочница) — только если владелец прямо назвал проект учебным, открытым или «в песочнице».
+    Названо закрытое хранилище из списка — оно. Возвращает (Repo, "") или (None, причина отказа)."""
+    from . import repos
+    low = order.lower()
+    private = repos.private_repos()
+    named = [r for r in private if re.search(rf"(?<![\w-]){re.escape(r.short.lower())}(?![\w-])", low)]
+    if len(named) == 1:
+        return named[0], ""
+    if OPEN_RE.search(order):
+        r = repos.default()
+        return (r, "") if r.name else (None, "открытого хранилища (песочницы) нет в настройке ядра")
+    if len(private) == 1:
+        return private[0], ""
+    if not private:
+        return None, ("Коммерческий проект ведётся только в закрытом хранилище, а его пока нет в настройке STRONG. "
+                      "Напишите Claude: «нужны шаги для закрытого хранилища». Если проект учебный, с выдуманными "
+                      "данными, напишите: «Проект (учебный): …».")
+    return None, ("Назовите закрытое хранилище проекта в поручении: "
+                  + ", ".join(r.short for r in private) + ".")
+
+
+def repo_of(st, pid: str):
+    """Хранилище проекта: из списка разрешённых и того же вида, что в мандате. Иначе — GitError (отправки нет)."""
+    from . import repos
+    p = st.project(pid) or {}
+    r = repos.get(p.get("repo"))
+    if not r or r.read_only or r.visibility != p.get("visibility"):
+        raise gitops.GitError(f"хранилища {p.get('repo')} нет в списке разрешённых или его вид не как в мандате")
+    return r
+
+
+def push_allowed(st, pid: str, say: bool = True) -> tuple[bool, str]:
+    """Непосредственно перед каждой отправкой проекта: вид хранилища по API совпадает с мандатом.
+    Закрытое хранилище стало открытым — проект «остановлен», все проверки текста снова действуют (privacy_rules),
+    владельцу — сообщение один раз. Открытое (учебное) хранилище — как раньше: сверка у отправки задачи."""
+    r = repo_of(st, pid)
+    if r.visibility != "private":
+        return True, r.visibility
+    vis = gitops.github(r).visibility()
+    if vis == "private":
+        return True, vis
+    if vis == "public":
+        p = st.project(pid) or {}
+        if p.get("status") not in ("остановлен", "отменён", "готов", "ошибка", "истекло"):
+            st.project_update(pid, status="остановлен")
+        st.log(pid, "отправка запрещена", why="закрытое хранилище стало открытым", repo=r.name)
+        if say and _once(st, pid, "public_repo"):
+            chat = ctx().owner_chat()
+            if chat:
+                ctx().tg.send(chat, f"{pid} «{p.get('name', '')}»: хранилище {r.name} стало ОТКРЫТЫМ — отправка "
+                                    "остановлена, в GitHub ничего не ушло. Сделайте хранилище снова закрытым "
+                                    f"(Settings → Change visibility → Private) и напишите «продолжить {p.get('name', '')}».")
+    return False, vis
+
+
+def privacy_rules(st, pid: str | None) -> tuple[list[str] | None, list[str]]:
+    """Что проверять в текстах для хранилища проекта (развилка 5 PR (2)): закрытое хранилище — без закрытых слов
+    и сверки с текстами владельца (код CRM их содержит); действует, только пока перед каждой отправкой API
+    подтверждает «закрыто» (push_allowed). (None, слова) — как раньше; ([], []) — закрытое. Ключи и номера карт —
+    всегда (privacy.problems)."""
+    from . import repos
+    p = st.project(pid) if pid else None
+    r = repos.get((p or {}).get("repo"))
+    if p and r and not r.read_only and r.visibility == "private" and p.get("visibility") == "private":
+        return [], []
+    return None, S.PRIVATE_WORDS
 
 
 def start_project(pid: str) -> None:
@@ -184,11 +267,12 @@ def arch_prompt(pid_or_task: str, purpose: str, spec: dict) -> tuple[str, str, s
     st = ctx().store
     if purpose in ("project_plan", "project_review"):
         p = st.project(pid_or_task)
-        snap_sha = gitops.rev("origin/main")
-        snap = _snap(snap_sha)
+        r = repo_of(st, pid_or_task)
+        snap_sha = gitops.rev("origin/main", r)
+        snap = _snap(snap_sha, r)
         order = st.card(pid_or_task).get("text", p["goal"])
         if purpose == "project_plan":
-            recent = st.recent_tasks()
+            recent = st.recent_tasks(project=pid_or_task)
             return (prompts.project_plan_prompt(order, p["repo"], p["visibility"], recent, snap, spec.get("previous"),
                                                 spec.get("edits") or [], memory_excerpt(pid_or_task)),
                     "project_plan", snap_sha)
@@ -202,16 +286,30 @@ def arch_prompt(pid_or_task: str, purpose: str, spec: dict) -> tuple[str, str, s
     if purpose == "rewrite":
         p = st.project(spec["pid"])
         stage = st.stage(spec["pid"], spec["stage_no"])
-        return (prompts.rewrite_prompt(p, spec["task"], spec["failure"], _snap(stage["head_sha"])), "rewrite",
-                stage["head_sha"])
+        return (prompts.rewrite_prompt(p, spec["task"], spec["failure"], _snap(stage["head_sha"], repo_of(st, p["id"]))),
+                "rewrite", stage["head_sha"])
     if purpose == "triage":
         return prompts.triage_prompt(spec["order"], spec["projects"]), "triage", None
+    if purpose in IMPORT_PURPOSES:
+        from . import importer
+        return importer.arch_prompt(pid_or_task, purpose, spec)
     raise ValueError(purpose)
 
 
-def _snap(sha: str) -> str:
+def arch_repo(ref: str, purpose: str):
+    """Из какого хранилища снимок для архитектора (build_job): копия CRM — из рабочей копии импорта; задачи и цели
+    проекта — из хранилища проекта; остальное — песочница."""
+    from . import importer, repos
+    if purpose in IMPORT_PURPOSES:
+        return importer.work_repo()
+    st = ctx().store
+    pid = ref if ref.startswith("P-") else st.card(ref).get("project")
+    return repo_of(st, pid) if pid else repos.default()
+
+
+def _snap(sha: str, r=None) -> str:
     from . import launch
-    return launch._snapshot(sha)
+    return launch._snapshot(sha, r=r)
 
 
 def memory_excerpt(pid: str) -> str:
@@ -249,7 +347,7 @@ def step_fix_project_plan(pid: str, plan: dict) -> dict:
     if _has_cycle({t["key"]: t["deps"] for stg in stages for t in stg["tasks"]}):
         return {"ok": False, "why": "в зависимостях задач есть цикл"}
     plan = dict(plan, stages=stages, name=(plan.get("name") or "проект").strip()[:40] or "проект")
-    h = schemas.plan_hash({"project": pid, "plan": plan, "repo": S.REPO})
+    h = schemas.plan_hash({"project": pid, "plan": plan, "repo": st.project(pid)["repo"]})
     budget = {"tasks_per_day": S.PROJECT_MAX_TASKS_PER_DAY, "fires_per_day": S.PROJECT_MAX_FIRES_PER_DAY,
               "arch_per_day": S.PROJECT_MAX_ARCH_PER_DAY, "claude_share": S.PROJECT_CLAUDE_SHARE}
     st.project_update(pid, plan=plan, plan_hash=h, name=plan["name"], goal=plan["goal"], budget=budget)
@@ -491,7 +589,8 @@ def closed_owner_texts(st, pid: str) -> list[str]:
 def _clean(st, pid: str, text: str, neutral: str) -> str:
     """Тексты для GitHub (коммиты слияния, PR этапа) — та же проверка, что тексты PR задач."""
     from . import privacy
-    return neutral if privacy.problems(text, closed_owner_texts(st, pid), S.PRIVATE_WORDS) else text
+    owner, words = privacy_rules(st, pid)
+    return neutral if privacy.problems(text, closed_owner_texts(st, pid) if owner is None else owner, words) else text
 
 
 @DBOS.step()
@@ -503,12 +602,14 @@ def step_stage_open(pid: str, no: int) -> dict:
     if not st.stage(pid, no):
         if halted(pid):
             return {"ok": False, "stopped": True}
-        gitops.fetch()
+        kw = _repo_kw(st, pid)
+        gitops.fetch(**kw)
         prev = st.stage(pid, no - 1) if no > 1 else None
-        base = prev["head_sha"] if prev else gitops.rev("origin/main")
+        base = prev["head_sha"] if prev else first_base(st, pid, kw)
         branch = gitops.stage_branch(pid, no)
         try:
-            head = gitops.stage_create(branch, base, may_push=lambda: not halted(pid))
+            head = gitops.stage_create(branch, base, may_push=lambda: not halted(pid) and push_allowed(st, pid)[0],
+                                       **kw)
         except gitops.Halted:
             return {"ok": False, "stopped": True}
         st.stage_put(pid, no, stg["title"], branch, base)
@@ -523,6 +624,27 @@ def step_stage_open(pid: str, no: int) -> dict:
         st.ptask_add(pid, no, t["key"], t["title"], t["text"], deps, t["criteria"], "план проекта", "plan")
     st.project_update(pid, stage_no=no)
     return {"ok": True}
+
+
+def first_base(st, pid: str, kw: dict) -> str:
+    """База этапа 1: main; в хранилище с проверенной копией CRM (этап 0), ещё не влитой в main, — ветка import
+    (развилка 11 PR (2): только после проверки импорта архитекторами на секреты, личные данные и части других систем)."""
+    main = gitops.rev("origin/main", **kw)
+    if not kw:
+        return main
+    r = kw["r"]
+    from . import importer
+    sha = importer.verified_sha(st, r)
+    if not sha:
+        return main
+    try:
+        gitops.rev(sha, r)
+    except gitops.GitError:
+        return main
+    if gitops.is_ancestor(sha, main, r):
+        return main                       # владелец уже влил копию в main
+    st.log(pid, "этап 1 от проверенной копии CRM", sha=sha[:12])
+    return sha
 
 
 def _note(st, pid: str, key: str, text: str | None = None) -> str:
@@ -569,7 +691,9 @@ def step_tick(pid: str, no: int) -> dict:
             msg = _clean(st, pid, f"{pid} {t['key']}: {t['title'][:80]} ({t['task_id']})",
                          f"{pid} задача {t['key']} ({t['task_id']})")
             res, val = gitops.stage_merge(stage["branch"], stage["head_sha"], card["pushed_sha"], msg,
-                                          int(time.time()), may_push=lambda: not halted(pid))
+                                          int(time.time()),
+                                          may_push=lambda: not halted(pid) and push_allowed(st, pid)[0],
+                                          **_repo_kw(st, pid))
             if res == "stopped":
                 stopped = True
                 continue
@@ -683,6 +807,12 @@ def step_tick(pid: str, no: int) -> dict:
     return out
 
 
+def _repo_kw(st, pid: str) -> dict:
+    """Хранилище для вызовов gitops: у песочницы — ничего (вызов как до PR (2)), у других — r=…"""
+    r = repo_of(st, pid)
+    return {} if r.default else {"r": r}
+
+
 def _task_text(st, p: dict, no: int, t: dict) -> str:
     stage = st.stage(p["id"], t["stage_no"]) or st.stage(p["id"], no)
     return prompts.project_task_text(p, stage, t, _note(st, p["id"], t["key"]), memory_excerpt(p["id"]))
@@ -745,9 +875,9 @@ def step_stage_pr(pid: str, no: int) -> str:
     title = _clean(st, pid, f"{pid} этап {no}: {stage['title'][:80]}", f"{pid} этап {no}")
     body = _clean(st, pid, body, f"Этап {no} проекта {pid}. Задач: {len(tasks)}. "
                                  "Вливает только владелец (STRONG MERGE).")
-    if halted(pid):                     # «СТОП» — PR этапа не создаётся до /go или «продолжить»
+    if halted(pid) or not push_allowed(st, pid)[0]:   # «СТОП» — PR этапа не создаётся до /go или «продолжить»
         return ""
-    gh = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API)
+    gh = gitops.github(repo_of(st, pid))
     url = gh.create_pr(stage["branch"], "main", title, body)
     st.stage_update(pid, no, pr_url=url)
     return url
@@ -757,8 +887,9 @@ def step_stage_pr(pid: str, no: int) -> str:
 def step_stage_input(pid: str, no: int) -> dict:
     st = ctx().store
     stage = st.stage(pid, no)
-    gitops.fetch()
-    return {"head": stage["head_sha"], "diff": gitops.diff_text(stage["base_sha"], stage["head_sha"])}
+    r = repo_of(st, pid)
+    gitops.fetch(r)
+    return {"head": stage["head_sha"], "diff": gitops.diff_text(stage["base_sha"], stage["head_sha"], r=r)}
 
 
 @DBOS.step()

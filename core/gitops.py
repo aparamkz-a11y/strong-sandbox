@@ -23,6 +23,7 @@ from pathlib import Path
 
 import requests
 
+from . import repos as R
 from . import settings as S
 
 JUNK_PARTS = {"__pycache__", ".pytest_cache", ".git", ".mypy_cache", ".ruff_cache"}
@@ -39,12 +40,13 @@ class GitError(RuntimeError):
 
 def install_git_auth(token: str, remote: str) -> None:
     """Ключ для git push ядра — заголовком через переменные окружения git (не в адресе и не
-    в аргументах). Только для https://github.com/. Добавляется к уже заданным GIT_CONFIG_*."""
+    в аргументах). Только для адреса этого хранилища (PR (2): у каждого хранилища свой ключ — ключ
+    песочницы не уходит в другие хранилища). Добавляется к уже заданным GIT_CONFIG_*."""
     if not token or not remote.startswith("https://github.com/"):
         return
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     n = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
-    os.environ[f"GIT_CONFIG_KEY_{n}"] = "http.https://github.com/.extraheader"
+    os.environ[f"GIT_CONFIG_KEY_{n}"] = f"http.{remote}.extraheader"
     os.environ[f"GIT_CONFIG_VALUE_{n}"] = f"AUTHORIZATION: basic {basic}"
     os.environ["GIT_CONFIG_COUNT"] = str(n + 1)
     os.environ["GIT_TERMINAL_PROMPT"] = "0"
@@ -65,41 +67,57 @@ def _head_tail(text: str, head: int = 150, tail: int = 600) -> str:
     return text if len(text) <= head + tail else f"{text[:head]} … {text[-tail:]}"
 
 
-def repo() -> Path:
-    d = S.CORE_REPO_DIR
+def _r(r: "R.Repo | None") -> "R.Repo":
+    """Хранилище вызова: не указано — песочница (как до PR (2))."""
+    return r or R.default()
+
+
+def _env(r: "R.Repo", env: dict | None = None) -> dict:
+    return dict(r.git_env(), **(env or {}))
+
+
+def repo(r: "R.Repo | None" = None) -> Path:
+    r = _r(r)
+    d = r.dir
     if not (d / ".git").exists():
         d.parent.mkdir(parents=True, exist_ok=True)
-        git("clone", "-q", "--no-tags", "--no-checkout", S.GIT_REMOTE, str(d), timeout=300)
+        git("clone", "-q", "--no-tags", "--no-checkout", r.remote, str(d), timeout=300, env=_env(r))
     return d
 
 
-def fetch() -> None:
+def fetch(r: "R.Repo | None" = None) -> None:
+    r = _r(r)
     git("fetch", "-q", "--prune", "--no-tags", "origin",
         "+refs/heads/main:refs/remotes/origin/main",
         f"+refs/heads/{BRANCH_PREFIX}T-*:refs/remotes/origin/{BRANCH_PREFIX}T-*",
-        f"+refs/heads/{S.STAGE_PREFIX}*:refs/remotes/origin/{S.STAGE_PREFIX}*", repo=repo(), timeout=300)
+        f"+refs/heads/{S.STAGE_PREFIX}*:refs/remotes/origin/{S.STAGE_PREFIX}*",
+        # ветка import (копия CRM) — у хранилищ проектов; шаблон, а не имя: ветки может ещё не быть
+        *([] if r.default else [f"+refs/heads/{IMPORT_BRANCH}*:refs/remotes/origin/{IMPORT_BRANCH}*"]),
+        repo=repo(r), timeout=300, env=_env(r))
 
 
 # Ветки задач ЗАПУСК-1 — в своём пространстве имён: номера задач в базе запуска начинаются с T-0001
 # и совпали бы со старыми ветками этапа А (claude/strong-T-0001 с открытым PR #4 уже есть на GitHub).
 BRANCH_PREFIX = "claude/strong-launch-"
+IMPORT_BRANCH = "import"            # копия CRM (этап 0 проекта) — ветка import закрытого хранилища
 
 
 def branch_name(task_id: str) -> str:
     return f"{BRANCH_PREFIX}{task_id}"
 
 
-def remote_sha(branch: str) -> str | None:
-    out = git("ls-remote", "origin", f"refs/heads/{branch}", repo=repo(), timeout=60).decode().split()
+def remote_sha(branch: str, r: "R.Repo | None" = None) -> str | None:
+    r = _r(r)
+    out = git("ls-remote", "origin", f"refs/heads/{branch}", repo=repo(r), timeout=60, env=_env(r)).decode().split()
     return out[0] if out else None
 
 
-def rev(ref: str) -> str:
-    return git("rev-parse", "--verify", f"{ref}^{{commit}}", repo=repo()).decode().strip()
+def rev(ref: str, r: "R.Repo | None" = None) -> str:
+    return git("rev-parse", "--verify", f"{ref}^{{commit}}", repo=repo(r)).decode().strip()
 
 
-def archive(sha: str) -> bytes:
-    return git("archive", "--format=tar", sha, repo=repo(), timeout=120)
+def archive(sha: str, r: "R.Repo | None" = None) -> bytes:
+    return git("archive", "--format=tar", sha, repo=repo(r), timeout=120)
 
 
 # ---------------------------------------------------------------- разбор архивов и сравнение
@@ -225,14 +243,16 @@ PUSH_RETRY_SEC = 10                 # пауза перед проверкой �
 
 
 def commit_and_push(task_id: str, base_sha: str, ch: Changes, message: str, when: int,
-                    expect_remote: str | None, may_retry=None) -> str:
+                    expect_remote: str | None, may_retry=None, r: "R.Repo | None" = None) -> str:
     """Коммит поверх base_sha и push в claude/strong-launch-<номер>. Дата коммита фиксирована (when):
     повтор шага после сбоя ядра даёт тот же коммит, и push ничего не меняет.
     expect_remote — какой должна быть ветка на GitHub до push (None — ветки быть не должно).
     После неудачного push: пауза, и если ветка уже указывает на наш коммит — успех; иначе ещё одна
     попытка, если may_retry() разрешает (например, нет «СТОП»)."""
-    d = repo()
-    idx = S.STATE / "core-index"
+    r = _r(r)
+    writable(r)
+    d = repo(r)
+    idx = S.STATE / ("core-index" if r.default else f"core-index-{r.short}")
     env = dict(AUTHOR, GIT_INDEX_FILE=str(idx), GIT_AUTHOR_DATE=f"{when} +0500",
                GIT_COMMITTER_DATE=f"{when} +0500")
     git("read-tree", base_sha, repo=d, env=env)
@@ -245,25 +265,31 @@ def commit_and_push(task_id: str, base_sha: str, ch: Changes, message: str, when
     commit = git("commit-tree", tree, "-p", base_sha, "-m", message, repo=d, env=env).decode().strip()
     idx.unlink(missing_ok=True)
     branch = branch_name(task_id)
-    current = remote_sha(branch)
+    current = remote_sha(branch, r)
     if current == commit:
         return commit                                   # повтор после сбоя: уже отправлено
     if current != expect_remote:
         raise GitError(f"ветка {branch} на GitHub изменилась без ядра")
     lease = f"--force-with-lease=refs/heads/{branch}:{expect_remote or ''}"
     try:
-        git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180)
+        git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180, env=_env(r))
     except GitError:
         time.sleep(PUSH_RETRY_SEC)
         try:
-            if remote_sha(branch) == commit:
+            if remote_sha(branch, r) == commit:
                 return commit                           # GitHub принял, но ответ потерялся
         except GitError:
             pass
         if may_retry is not None and not may_retry():
             raise
-        git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180)
+        git("push", "-q", lease, "origin", f"{commit}:refs/heads/{branch}", repo=d, timeout=180, env=_env(r))
     return commit
+
+
+def writable(r: "R.Repo") -> None:
+    """В хранилище «только чтение» (CRM) ядро не пишет никогда — проверка кодом перед каждой записью."""
+    if r.read_only:
+        raise GitError(f"хранилище {r.name} — только чтение: запись запрещена")
 
 
 # ---------------------------------------------------------------- ветки этапов проекта
@@ -282,32 +308,37 @@ class Halted(Exception):
     """«СТОП» (общий или проекта) — запись в GitHub не делается."""
 
 
-def stage_create(branch: str, base_sha: str, may_push=lambda: True) -> str:
+def stage_create(branch: str, base_sha: str, may_push=lambda: True, r: "R.Repo | None" = None) -> str:
     """Ветка этапа от base_sha (main или ветка прошлого этапа). Уже есть — не трогаем (история не переписывается).
     may_push() проверяется непосредственно перед push: False — Halted, в GitHub ничего не пишется."""
     ref = _stage_ref(branch)
-    current = remote_sha(branch)
+    r = _r(r)
+    writable(r)
+    current = remote_sha(branch, r)
     if current:
         return current
     if not may_push():
         raise Halted(branch)
-    git("push", "-q", f"--force-with-lease={ref}:", "origin", f"{base_sha}:{ref}", repo=repo(), timeout=180)
+    git("push", "-q", f"--force-with-lease={ref}:", "origin", f"{base_sha}:{ref}", repo=repo(r), timeout=180,
+        env=_env(r))
     return base_sha
 
 
 def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when: int,
-                may_push=lambda: True) -> tuple[str, str]:
+                may_push=lambda: True, r: "R.Repo | None" = None) -> tuple[str, str]:
     """Принятая задача — в ветку этапа: слияние без рабочей копии (merge-tree), коммит с двумя родителями,
     push только поверх ожидаемой вершины (без перезаписи истории). («ok», sha) | («conflict», файлы) |
     («moved», вершина) — ветку этапа кто-то сдвинул; («stopped», "») — «СТОП» перед push, ничего не записано."""
     ref = _stage_ref(branch)
-    d = repo()
-    current = remote_sha(branch)
+    rp = _r(r)
+    writable(rp)
+    d = repo(rp)
+    current = remote_sha(branch, rp)
     if current != expect_head:
         if current:
             # повтор шага после перезапуска ядра: этот же шаг уже влил задачу (родители — прежняя вершина и
             # коммит задачи) — тот же итог, а не «ветку сдвинули»
-            fetch()
+            fetch(rp)
             try:
                 parents = git("rev-list", "--parents", "-n", "1", current, repo=d).decode().split()[1:]
             except GitError:
@@ -315,7 +346,7 @@ def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when
             if parents == [expect_head, task_sha]:
                 return "ok", current
         return "moved", current or ""
-    fetch()
+    fetch(rp)
     if subprocess.run(["git", "-C", str(d), "merge-base", "--is-ancestor", task_sha, expect_head],
                       capture_output=True, timeout=60, env=dict(os.environ)).returncode == 0:
         return "ok", expect_head          # повтор после перезапуска: задача уже в ветке этапа — второго слияния нет
@@ -331,12 +362,13 @@ def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when
     commit = git("commit-tree", tree, "-p", expect_head, "-p", task_sha, "-m", message, repo=d, env=env).decode().strip()
     if not may_push():
         return "stopped", ""
-    git("push", "-q", f"--force-with-lease={ref}:{expect_head}", "origin", f"{commit}:{ref}", repo=d, timeout=180)
+    git("push", "-q", f"--force-with-lease={ref}:{expect_head}", "origin", f"{commit}:{ref}", repo=d, timeout=180,
+        env=_env(rp))
     return "ok", commit
 
 
-def diff_text(base_sha: str, head_sha: str, limit: int = 60_000) -> str:
-    out = git("diff", "--no-color", "--no-ext-diff", base_sha, head_sha, repo=repo()).decode(errors="replace")
+def diff_text(base_sha: str, head_sha: str, limit: int = 60_000, r: "R.Repo | None" = None) -> str:
+    out = git("diff", "--no-color", "--no-ext-diff", base_sha, head_sha, repo=repo(r)).decode(errors="replace")
     return out if len(out) <= limit else out[:limit] + "\n…[дифф обрезан]"
 
 
@@ -362,6 +394,15 @@ class GitHub:
                           json={"head": head, "base": base, "title": title, "body": body})
         r.raise_for_status()
         return r.json()["html_url"]
+
+    def info(self) -> dict:
+        """Сведения о хранилище по API (default_branch, private) или {} — нет доступа или GitHub не ответил."""
+        try:
+            r = requests.get(f"{self.api}/repos/{self.repo}", headers=self.h, timeout=30)
+            data = r.json() if r.status_code == 200 else {}
+            return data if isinstance(data, dict) else {}
+        except (requests.RequestException, ValueError):
+            return {}
 
     def visibility(self) -> str:
         """private | public | unknown — вид хранилища по API (сверяется с мандатом перед каждой отправкой)."""
@@ -390,6 +431,17 @@ class GitHub:
             return "pending"
         ok = all(x.get("conclusion") in ("success", "skipped", "neutral") for x in runs)
         return "success" if ok else "failure"
+
+
+def github(r: "R.Repo | None" = None) -> GitHub:
+    """API GitHub с ключом этого хранилища (у песочницы — прежний ключ ядра)."""
+    r = _r(r)
+    return GitHub(r.token(), r.name, S.GITHUB_API)
+
+
+def is_ancestor(a: str, b: str, r: "R.Repo | None" = None) -> bool:
+    return subprocess.run(["git", "-C", str(repo(r)), "merge-base", "--is-ancestor", a, b], capture_output=True,
+                          timeout=60, env=dict(os.environ)).returncode == 0
 
 
 def wait_until(deadline: float) -> bool:

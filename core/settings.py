@@ -46,6 +46,15 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "")            # owner/name
 GITHUB_TOKEN = _cred("github_token", "GITHUB_TOKEN")
 GITHUB_API = os.environ.get("STRONG_GITHUB_API", "https://api.github.com")
 GIT_REMOTE = os.environ.get("STRONG_GIT_REMOTE", f"https://github.com/{REPO}.git")
+# ПРОЕКТНЫЙ РЕЖИМ, PR (2): список разрешённых хранилищ проектов — «владелец/имя:private» через запятую
+# (/etc/strong/core.env). Хранилище GITHUB_REPOSITORY (песочница) — всегда в списке, открытое.
+REPOS = os.environ.get("STRONG_REPOS", "")
+CRM_REPO = os.environ.get("STRONG_CRM_REPO", "")           # действующая CRM: только чтение
+# Другие системы владельца, части которых не копируются из CRM (имена через запятую) — только в настройке сервера,
+# не в коде: открытое хранилище не должно знать их названий.
+IMPORT_EXCLUDE = [w.strip() for w in os.environ.get("STRONG_IMPORT_EXCLUDE", "").split(",") if w.strip()]
+# Адрес git остальных хранилищ ({repo} — владелец/имя). В тестах — путь к локальному «GitHub».
+GIT_REMOTE_TEMPLATE = os.environ.get("STRONG_GIT_REMOTE_TEMPLATE", "https://github.com/{repo}.git")
 
 TELEGRAM_TOKEN = _cred("telegram_token", "TELEGRAM_BOT_TOKEN")
 TELEGRAM_API = os.environ.get("STRONG_TELEGRAM_API", "https://api.telegram.org")

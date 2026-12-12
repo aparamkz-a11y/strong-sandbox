@@ -93,8 +93,25 @@ TRIAGE = _obj({                     # новое поручение владел
     "stage_no": {"type": "integer"},                      # для нового: этап, куда добавить (0 — текущий)
 })
 
+# ---------------------------------------------------------------- копия CRM (этап 0 проекта, PR (2))
+def _paths(max_items: int = 300) -> dict:
+    return {"type": "array", "items": {"type": "string", "maxLength": 400}, "maxItems": max_items}
+
+
+IMPORT_REVIEW = _obj({              # архитектор Claude: список копии и решения по находкам
+    "exclude": _paths(),             # пути или папки («dir/»), которые не копировать
+    "keep": _paths(),                # из исключённых по умолчанию (данные) и файлов с находками — оставить (точные пути)
+    "notes": {"type": "string", "maxLength": 600},
+})
+
+IMPORT_VERDICT = _obj({             # оба архитектора: итоговая копия до отправки
+    "verdict": {"type": "string", "enum": ["ПРИНЯТЬ", "ДОРАБОТАТЬ"]},
+    "exclude": _paths(),             # что убрать из копии (пути или папки «dir/»)
+    "remarks": _arr(10),
+})
+
 SCHEMAS = {"plan": PLAN, "review": REVIEW, "verdict": VERDICT, "project_plan": PROJECT_PLAN,
-           "rewrite": REWRITE, "triage": TRIAGE}
+           "rewrite": REWRITE, "triage": TRIAGE, "import_review": IMPORT_REVIEW, "import_verdict": IMPORT_VERDICT}
 
 
 class SchemaError(ValueError):
