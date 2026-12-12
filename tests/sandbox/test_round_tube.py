@@ -80,3 +80,10 @@ def test_out_of_range(name, bad):
 def test_wall_too_thick(d, t):
     with pytest.raises(ValueError, match="2t < D"):
         round_tube_mass(d, t, 1000)
+
+
+def test_stage_reference_1_2_and_1_2a():
+    # Единый эталон плана этапа: 4,21712 ± 0,00001 кг (формула даёт ~4,217117)
+    mass = round_tube_mass(60, 3, 1000, 7850)
+    assert mass == pytest.approx(4.21712, abs=1e-5, rel=0)
+    assert 4.21708 != pytest.approx(4.21712, abs=1e-5, rel=0)
