@@ -22,5 +22,6 @@ def profile_tube_mass(width_mm, height_mm, wall_mm, length_mm, density_kg_m3=785
     if 2 * wall_mm >= min(width_mm, height_mm):
         raise ValueError("wall_mm: 2 × wall_mm должно быть меньше меньшей стороны")
     # Эквивалент W×H − (W−2t)×(H−2t), без вычитания близких величин
-    area_mm2 = 2 * wall_mm * ((width_mm - wall_mm) + (height_mm - wall_mm))
+    # Слагаемые умножаются на t по отдельности, чтобы сумма не переполнялась
+    area_mm2 = 2 * (wall_mm * (width_mm - wall_mm) + wall_mm * (height_mm - wall_mm))
     return area_mm2 * length_mm * density_kg_m3 * 1e-9

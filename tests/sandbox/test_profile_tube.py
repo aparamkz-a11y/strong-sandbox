@@ -35,6 +35,12 @@ def test_wall_equal_half_square():
         profile_tube_mass(40, 40, 20, 1000)
 
 
+def test_no_overflow_in_intermediate_sum():
+    result = profile_tube_mass(1e308, 1e308, 1e-308, 1000)
+    assert math.isfinite(result)
+    assert result == pytest.approx(4 * 1000 * 7850.0 * 1e-9, rel=1e-6)
+
+
 BAD = [0, -1, math.nan, math.inf, -math.inf, "5", True, False]
 
 
