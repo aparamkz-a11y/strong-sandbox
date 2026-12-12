@@ -1,0 +1,1 @@
+{"task_id": "T-0031", "status": "готово", "summary": "Добавлена функция расчёта массы листа с проверкой аргументов и параметризованные тесты к ней.", "files": ["sandbox/sheet.py", "tests/sandbox/test_sheet.py", "strong-report/T-0031.json"], "tests": "35 passed in 0.06s"}
