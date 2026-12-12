@@ -287,8 +287,40 @@ def test_name_rules(monkeypatch):
     assert nr("src/app.js", "100644", 10) is None
 
 
+def test_name_rules_deploy_and_backup_mechanisms_never_copied(monkeypatch):
+    """Условия GPT §5: механизмы боевой выкладки и резервного копирования — hard по имени; ops/, scripts/ — решает
+    архитектор (в копию по умолчанию идут, но показываются ему отдельным списком)."""
+    monkeypatch.setattr(S, "IMPORT_EXCLUDE", OTHERS)
+    nr = importer.name_rule
+    deploy = ("hard", importer.DEPLOY)
+    for path in ("nixpacks.toml", "Procfile", "railway.json", "railway.toml", "fly.toml", "render.yaml", "vercel.json",
+                 "netlify.toml", "docker-compose.yml", "docker-compose.prod.yaml", "Dockerfile", "api/Dockerfile.prod",
+                 "deploy/run.sh", "infra/deployment/db-backup.yml", "Deploy/x.ts"):
+        assert nr(path, "100644", 10) == deploy, path
+    for path in ("ops/backup.sh", "scripts/deploy-prod.sh", "scripts/build.js", "src/deployStatus.tsx",
+                 "docs/docker.md", "render.yml.example"):
+        assert nr(path, "100644", 10) is None, path
+    assert importer.suspects(["ops/backup.sh", "scripts/build.js", "src/app.js", "tools/pg_dump.sh",
+                              "src/deployStatus.tsx"]) == ["ops/backup.sh", "scripts/build.js", "tools/pg_dump.sh",
+                                                           "src/deployStatus.tsx"]
+
+
+def test_js_imports_are_resolved_to_repo_paths():
+    text = "\n".join(["import { a } from '../deploy/backup';", "import './side.css';", "export * from \"./b.js\";",
+                      "const c = require('./lib/c');", "const d = await import('@/x/d');", "import React from 'react';",
+                      "import {", "  e,", "} from '/root/e'"])
+    got = importer.js_imports("src/app/main.ts", text)
+    assert got == [[1, "src/deploy/backup"], [2, "src/app/side.css"], [3, "src/app/b.js"], [4, "src/app/lib/c"],
+                   [5, "src/x/d"], [5, "x/d"], [9, "root/e"]]
+    assert importer.js_imports("src/app.py", "from './x' import y") == []
+    entries = {"src/app/b.ts": 1, "src/app/lib/c/index.js": 1, "x/d.tsx": 1}
+    assert importer._resolve(entries, "src/app/b.js") == "src/app/b.ts"
+    assert importer._resolve(entries, "src/app/lib/c") == "src/app/lib/c/index.js"
+    assert importer._resolve(entries, "x/d") == "x/d.tsx" and importer._resolve(entries, "nope") is None
+
+
 # ================================================================ копия CRM: целиком, без истории
-def make_crm(world) -> None:
+def make_crm(world, extra: dict | None = None) -> None:
     bare = world.gh / f"{CRM}.git"
     git("init", "-q", "--bare", "-b", "main", str(bare))
     w = world.tmp / "crm-src"
@@ -310,6 +342,7 @@ def make_crm(world) -> None:
         "db/schema.sql": "CREATE TABLE products (id int);\n",
         "prisma/migrations/001/migration.sql": "CREATE TABLE t (id int);\n", "docs/clients.csv": "a,b\n",
         "src/bridge.js": "// see othersys docs\n",
+        **(extra or {}),
     }
     for path, text in files.items():
         (w / path).parent.mkdir(parents=True, exist_ok=True)
@@ -466,3 +499,49 @@ def test_crm_copy_source_is_named_by_owner_not_main_by_default(world):
     r = start("импорт CRM из no-such-branch", 3)
     f = raw(importer.step_import_fetch)(r["iid"])
     assert not f["ok"] and "«no-such-branch»" in f["why"]
+
+
+def test_crm_copy_blocked_while_code_imports_excluded_modules(world, monkeypatch):
+    """Условия GPT §5: выкладка не копируется; код копии, который импортирует исключённые модули (часть другой
+    системы, выкладка), — блокер: копия не уходит, пока архитектор не решит; прочие такие импорты — в находки отчёта."""
+    from core import memory
+    monkeypatch.setattr(memory, "KNOW", world.tmp / "state" / "knowledge")
+    make_crm(world, {
+        "Procfile": "web: node server.js\n", "docker-compose.prod.yml": "services: {}\n", "Dockerfile": "FROM node\n",
+        "deploy/backup.ts": "export const run = 1;\n",
+        "src/server.ts": "import { run } from '../deploy/backup';\nimport u from './util.js';\n",
+        "src/util.ts": "export default 1;\n",
+        "src/sync.js": "// othersys api\n", "src/jobs.js": "const s = require('./sync');\n",
+        "src/view.js": "import {\n  c\n} from './client';\n",
+        "scripts/deploy-prod.sh": "echo deploy\n",
+    })
+    iid, st = run_import(world)
+    d = importer.load(iid)
+    for p in ("Procfile", "docker-compose.prod.yml", "Dockerfile", "deploy/backup.ts"):
+        assert d["hard"][p] == importer.DEPLOY, p
+    got = {(x["file"], x["target"], x["blocker"]) for x in importer.links(d, importer.candidates(d))}
+    assert got == {("src/server.ts", "deploy/backup.ts", True), ("src/jobs.js", "src/sync.js", True),
+                   ("src/view.js", "src/client.js", False)}                     # util.js → util.ts — в копии
+    text, kind, _ = importer.arch_prompt(iid, "import_review", {})
+    assert "src/server.ts (строка 1) → deploy/backup.ts — " + importer.DEPLOY + " — БЛОКЕР" in text
+    assert "src/view.js (строка 3) → src/client.js" in text and "scripts/deploy-prod.sh" in text
+    assert "БЛОКЕР: импорт исключённого" in text
+    text, kind, _ = importer.arch_prompt(iid, "import_verdict", {"round": 1})
+    assert kind == "import_verdict" and "src/jobs.js (строка 1) → src/sync.js" in text and "«ДОРАБОТАТЬ»" in text
+    # архитекторы «приняли», но блокер есть — копия не уходит
+    res = raw(importer.step_import_push)(iid)
+    assert not res["ok"] and "блокер до решения архитектора" in res["why"]
+    assert "src/server.ts" in res["why"] and "src/jobs.js" in res["why"] and "src/view.js" not in res["why"]
+    assert "import" not in git("--git-dir", str(world.gh / f"{PRIV}.git"), "branch", "--list")
+    assert st.get(f"import_verified:{PRIV}") is None and not world.api.prs
+    # решение архитектора: импортирующие файлы не переносить — копия уходит, импорт данных — в отчёте
+    raw(importer.step_import_exclude)(iid, {"claude": {"exclude": ["src/server.ts", "src/jobs.js"]}})
+    res = raw(importer.step_import_push)(iid)
+    assert res["ok"], res
+    files = tree_of(world, "import")
+    assert not {"Procfile", "docker-compose.prod.yml", "Dockerfile", "deploy/backup.ts", "src/server.ts"} & set(files)
+    assert "src/util.ts" in files and "scripts/deploy-prod.sh" in files                # не жёстко — архитектор оставил
+    body = world.api.prs[-1]["body"]
+    assert "- Procfile — " + importer.DEPLOY in body and "- deploy/backup.ts — " + importer.DEPLOY in body
+    assert "## Найдено сканером: импорт исключённого" in body
+    assert "- src/view.js (строка 3) → src/client.js — найдено: ИИН" in body and FAKE_IIN not in body

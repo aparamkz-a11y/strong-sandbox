@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import subprocess
 import time
@@ -85,6 +86,22 @@ DATA_EXT = {".sql", ".csv", ".tsv", ".xlsx", ".xls", ".ods", ".dump", ".bak", ".
             ".db", ".mdb", ".accdb", ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".log", ".pdf", ".doc", ".docx"}
 DATA_DIRS = {"backup", "backups", "dump", "dumps", "export", "exports", "upload", "uploads", "storage", "media",
              "attachments", "logs"}
+# Механизмы боевой выкладки и резервного копирования боевой базы — не копируются никогда (по имени, условия GPT §5).
+DEPLOY = "механизм боевой выкладки или резервного копирования"
+DEPLOY_NAMES = {"nixpacks.toml", "procfile", "railway.json", "railway.toml", "fly.toml", "render.yaml", "vercel.json",
+                "netlify.toml", "dockerfile"}
+DEPLOY_RE = re.compile(r"^(?:docker-compose.*\.ya?ml|dockerfile\..+)$", re.I)
+DEPLOY_DIRS = {"deploy", "deployment"}
+# Не жёстко: архитектор смотрит и решает (скрипты выкладки, резервного копирования).
+SUSPECT_DIRS = {"ops", "scripts", "infra", "devops"}
+SUSPECT_NAME_RE = re.compile(r"deploy|backup|pg_?dump", re.I)
+OTHER_HARD = "часть другой системы владельца"
+# Импорты в коде копии (.ts/.tsx/.js …): ведут ли на исключённые пути.
+JS_EXT = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+JS_IMPORT_RES = [re.compile(r"\bfrom\s*['\"]([^'\"\n]+)['\"]"),
+                 re.compile(r"(?:^|[;\s])import\s*['\"]([^'\"\n]+)['\"]"),
+                 re.compile(r"\b(?:require|import)\s*\(\s*['\"]([^'\"\n]+)['\"]\s*\)")]
+LINK = "импорт исключённого"
 
 
 def ctx():
@@ -105,9 +122,12 @@ def name_rule(path: str, mode: str, size: int) -> tuple[str, str] | None:
         return "hard", "подмодуль (другое хранилище)"
     if ".git" in parts or ".github" in parts or low == ".gitmodules":
         return "hard", "служебные файлы git и GitHub (.git, .github)"
+    lowparts = [p.lower() for p in parts[:-1]]
+    if low in DEPLOY_NAMES or DEPLOY_RE.match(low) or any(p in DEPLOY_DIRS for p in lowparts):
+        return "hard", DEPLOY
     other = other_re()
     if other and other.search(path):
-        return "hard", "часть другой системы владельца"
+        return "hard", OTHER_HARD
     if low == ".env" or (low.startswith(".env.") and not low.endswith(ENV_OK)) or low.endswith(".env"):
         return "hard", "файл настроек с секретами (.env)"
     ext = Path(low).suffix
@@ -115,7 +135,6 @@ def name_rule(path: str, mode: str, size: int) -> tuple[str, str] | None:
         return "hard", "ключ, сертификат или файл доступа"
     if size > MAX_FILE:
         return "hard", "больше 50 МБ"
-    lowparts = [p.lower() for p in parts[:-1]]
     if ext in DATA_EXT and not (ext == ".sql" and "migrations" in lowparts):
         return "soft", f"данные ({ext})"
     hit = next((p for p in lowparts if p in DATA_DIRS), None)
@@ -170,6 +189,78 @@ def scan_text(text: str) -> dict[str, list[int]]:
         if other and other.search(line):
             add(OTHER, no)
     return out
+
+
+def js_imports(path: str, text: str) -> list[list]:
+    """Импорты файла .ts/.tsx/.js: [номер строки, путь в хранилище без расширения]. Только относительные («./», «../»),
+    от корня («/») и «@/», «~/» (корень или src/); пакеты не разбираются (их названия ловит проверка содержимого)."""
+    if not path.lower().endswith(JS_EXT):
+        return []
+    base = posixpath.dirname(path)
+    out = []
+    for rx in JS_IMPORT_RES:
+        for m in rx.finditer(text):
+            spec = m.group(1).split("?")[0].strip()
+            if spec.startswith(("./", "../")) or spec in (".", ".."):
+                targets = [posixpath.normpath(posixpath.join(base, spec))]
+            elif spec.startswith("/"):
+                targets = [posixpath.normpath(spec.lstrip("/"))]
+            elif spec.startswith(("@/", "~/")):
+                targets = [posixpath.normpath(spec[2:]), posixpath.normpath("src/" + spec[2:])]
+            else:
+                continue
+            line = text.count("\n", 0, m.start(1)) + 1
+            for t in targets:
+                if t and not t.startswith(".."):
+                    item = [line, t]
+                    if item not in out:
+                        out.append(item)
+    return sorted(out)
+
+
+def _resolve(entries: dict, target: str) -> str | None:
+    """Путь импорта → файл хранилища (с расширением, index, или .js вместо .ts)."""
+    tries = [target] + [target + e for e in JS_EXT + (".json",)] + [f"{target}/index{e}" for e in JS_EXT]
+    stem, ext = posixpath.splitext(target)
+    if ext in (".js", ".jsx", ".mjs", ".cjs"):
+        tries += [stem + e for e in (".ts", ".tsx", ".mts", ".cts")]
+    return next((t for t in tries if t in entries), None)
+
+
+def _blocking(d: dict, target: str) -> bool:
+    """Исключённый модуль — часть другой системы или выкладка (по имени, по содержимому) либо исключён архитектором."""
+    if d.get("hard", {}).get(target) in (OTHER_HARD, DEPLOY):
+        return True
+    if OTHER in (d.get("findings", {}).get(target) or {}):
+        return True
+    return _covered(target, list((d.get("exclude") or {}).keys()))
+
+
+def links(d: dict, paths: list[str]) -> list[dict]:
+    """Код копии импортирует то, что в копию не идёт: файл, строка, куда, причина, блокер ли."""
+    inside = set(paths)
+    out = []
+    for path in paths:
+        for line, target in d.get("imports", {}).get(path) or []:
+            hit = _resolve(d["entries"], target)
+            if hit and hit not in inside:
+                out.append({"file": path, "line": line, "target": hit, "why": _reason(d, hit),
+                            "blocker": _blocking(d, hit)})
+    return out
+
+
+def links_text(items: list[dict], blockers_only: bool = False) -> str:
+    rows = [f"- {x['file']} (строка {x['line']}) → {x['target']} — {x['why']}"
+            + (" — БЛОКЕР" if x["blocker"] and not blockers_only else "")
+            for x in items if x["blocker"] or not blockers_only]
+    text = "\n".join(rows) or "нет"
+    return text if len(text) <= 20_000 else text[:20_000] + "\n…[обрезано]"
+
+
+def suspects(paths: list[str]) -> list[str]:
+    """Возможные скрипты выкладки и резервного копирования (не жёстко — решает архитектор)."""
+    return [p for p in paths if any(x.lower() in SUSPECT_DIRS for x in p.split("/")[:-1])
+            or SUSPECT_NAME_RE.search(p.split("/")[-1])]
 
 
 # ================================================================ состояние импорта (закрытая папка ядра)
@@ -355,7 +446,7 @@ def step_import_scan(iid: str) -> dict:
     st = ctx().store
     d = load(iid)
     tgt = repos.get(d["target"])
-    hard, soft, findings, binary = {}, {}, {}, []
+    hard, soft, findings, binary, imports = {}, {}, {}, [], {}
     check = []
     for path, (mode, kind, oid, size) in d["entries"].items():
         rule = name_rule(path, mode, size)
@@ -378,17 +469,22 @@ def step_import_scan(iid: str) -> dict:
         if b"\0" in data[:8000]:
             binary += by_oid[oid]
             continue
-        f = scan_text(data.decode("utf-8", errors="replace"))
+        text = data.decode("utf-8", errors="replace")
+        f = scan_text(text)
         for path in by_oid[oid]:
             if f:
                 findings[path] = f
-    d.update(hard=hard, soft=soft, findings=findings, binary=sorted(binary))
+            imp = js_imports(path, text)
+            if imp:
+                imports[path] = imp
+    d.update(hard=hard, soft=soft, findings=findings, binary=sorted(binary), imports=imports)
     save(iid, d)
     cats: dict[str, int] = {}
     for f in findings.values():
         for c in f:
             cats[c] = cats.get(c, 0) + 1
-    st.log(iid, "проверка списка и содержимого", hard=len(hard), soft=len(soft), findings=cats, binary=len(binary))
+    st.log(iid, "проверка списка и содержимого", hard=len(hard), soft=len(soft), findings=cats, binary=len(binary),
+           imports=len(imports))
     return {"hard": len(hard), "soft": len(soft), "findings": len(findings)}
 
 
@@ -531,8 +627,11 @@ def arch_prompt(iid: str, purpose: str, spec: dict) -> tuple[str, str, str | Non
     d = load(iid)
     if purpose == "import_review":
         sha = d.get("snapshots", {}).get("review")
+        cand = candidates(d)
         return prompts.import_review_prompt(d["crm"], d["target"], S.IMPORT_EXCLUDE, len(d["entries"]), d.get("hard", {}),
-                                            d.get("soft", {}), _findings_text(d), d.get("binary") or []), \
+                                            d.get("soft", {}), _findings_text(d), d.get("binary") or [],
+                                            links=links_text(links(d, cand)),
+                                            suspects="\n".join(suspects(cand)[:500])), \
             "import_review", sha
     sha = d.get("snapshots", {}).get(f"final{spec['round']}")
     cand = candidates(d)
@@ -544,7 +643,8 @@ def arch_prompt(iid: str, purpose: str, spec: dict) -> tuple[str, str, str | Non
         if p not in inside and p not in excluded:
             excluded[p] = "находка: " + ", ".join(f)
     return prompts.import_verdict_prompt(d["crm"], d["target"], S.IMPORT_EXCLUDE, _listing(d, cand), excluded,
-                                         _findings_text(d), d.get("review_notes", ""), spec["round"]), \
+                                         _findings_text(d), d.get("review_notes", ""), spec["round"],
+                                         links=links_text(links(d, cand))), \
         "import_verdict", sha
 
 
@@ -559,6 +659,11 @@ def step_import_push(iid: str) -> dict:
         return {"ok": False, "why": "stopped"}
     if not r or r.visibility != "private" or r.read_only:
         return {"ok": False, "why": "хранилище копии не закрытое по настройке"}
+    block = [x for x in links(d, candidates(d)) if x["blocker"]]
+    if block:                                  # код копии тянет часть другой системы или выкладку — решает архитектор
+        st.log(iid, "отправка остановлена", why="импорт исключённого", files=sorted({x["file"] for x in block})[:20])
+        return {"ok": False, "why": "код копии импортирует исключённые модули (часть другой системы или выкладка) — "
+                                    "блокер до решения архитектора:\n" + links_text(block)[:1500]}
     vis = gitops.github(r).visibility()
     if vis != "private":
         st.log(iid, "отправка запрещена", why="вид хранилища", visibility=vis)
@@ -628,7 +733,8 @@ def report_text(d: dict, paths: list[str], iid: str) -> str:
     out = [f"Копия CRM ({iid}): состояние кода без истории изменений.", "",
            f"Источник: {_source_line(d)}.", f"Основа ветки import: main хранилища, коммит {d['main_sha']}.", "",
            f"Файлов в копии: {len(paths)}. Не перенесено: {len(excluded)}.",
-           "Проверено до отправки: ключи и токены, номера карт, пароли, ИИН, телефоны, e-mail, другие системы; "
+           "Проверено до отправки: ключи и токены, номера карт, пароли, ИИН, телефоны, e-mail, другие системы, "
+           "механизмы выкладки, импорты исключённого в коде; "
            "оба архитектора приняли копию.", "", "## Не перенесено (имя — причина)"]
     out += [f"- {p} — {_reason(d, p)}" for p in excluded] or ["- ничего"]
     out += ["", "## Найдено сканером (вид — номера строк; значения не записываются)"]
@@ -638,6 +744,9 @@ def report_text(d: dict, paths: list[str], iid: str) -> str:
         out.append(f"- {p} — " + "; ".join(f"{c}: строки {_lines(n)}" for c, n in f.items()) + f" — {state}")
     if not found:
         out.append("- ничего")
+    out += ["", f"## Найдено сканером: {LINK} (код копии ссылается на неперенесённый файл)"]
+    lt = links_text(links(d, paths))
+    out += [lt if lt != "нет" else "- ничего"]
     kept = sorted(set(d.get("keep") or []) & keep)
     out += ["", "## Оставлено архитектором после проверки"] + ([f"- {p}" for p in kept] or ["- ничего"])
     if d.get("binary"):
