@@ -13,13 +13,13 @@ def _check(name, value, limits):
     low, high, unit = limits
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{name}: ожидается int или float, получено {type(value).__name__}")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"{name}: значение должно быть конечным числом")
     # Сравнение до преобразования во float: большие int не вызывают OverflowError.
-    if value <= 0:
-        raise ValueError(f"{name}: значение должно быть положительным")
-    if value < low or value > high:
-        raise ValueError(f"{name}: значение вне диапазона {low}–{high} {unit}")
+    # NaN не проходит включительную проверку диапазона, ±∞ выходит за границы.
+    if not (low <= value <= high):
+        reason = "нечисловое или бесконечное значение, " if isinstance(value, float) and not math.isfinite(value) else ""
+        raise ValueError(
+            f"{name}: {reason}значение вне допустимого диапазона {low}–{high} {unit} (включительно)"
+        )
     return value
 
 

@@ -35,8 +35,17 @@ def test_explicit_density():
 
 @pytest.mark.parametrize("wall", [20, 20.0, 25, 100])
 def test_geometry_violation(wall):
-    with pytest.raises(ValueError, match="wall_mm"):
+    with pytest.raises(ValueError, match=r"wall_mm: удвоенная толщина .* строго меньше меньшей стороны"):
         call(wall_mm=wall)
+
+
+@pytest.mark.parametrize(
+    "name,bad",
+    [("width_mm", 0), ("height_mm", -1), ("wall_mm", math.nan), ("length_mm", math.inf), ("density_kg_m3", -5)],
+)
+def test_range_message_has_range(name, bad):
+    with pytest.raises(ValueError, match=rf"{name}: .*допустимого диапазона .*–"):
+        call(**{name: bad})
 
 
 @pytest.mark.parametrize("name", list(VALID))
