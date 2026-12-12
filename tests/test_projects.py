@@ -581,3 +581,148 @@ def test_live_project_code_repeats_project_text_in_open_sandbox(env):
     assert not any("Запустить исполнителя?" in t for t in texts) and not any("блокер" in t for t in texts[4:])
     remarks = env["rows"]("SELECT data FROM task_log WHERE phase='доработка'")
     assert not any("текст сообщения владельца" in r[0] for r in remarks)
+
+
+# ================================================================ живая проверка P-002, «продолжить»
+def _ptask_with_old_task(w, monkeypatch, key, status, ptask_status, text="прежний текст задачи"):
+    """Задача проекта, у которой ключ повтора попытки 0 уже занят прежней задачей (как T-0024..T-0026)."""
+    from core import projects
+    monkeypatch.setattr(projects, "memory_excerpt", lambda pid: "")
+    st, pid = w.st, w.pid
+    st.ptask_update(pid, "1.1", status="принята")                 # первая задача этапа уже влита
+    st.ptask_add(pid, 1, key, "круглая труба", "Модуль круглой трубы.", [], ["тесты"], "план проекта", "plan")
+    old, _ = st.create_task_limited(text, 50, key=f"{pid}:{key}:0")
+    st.update_task(old, status=status)
+    st.ptask_update(pid, key, status=ptask_status, task_id=old)
+    return old
+
+
+def test_continue_after_blocker_starts_new_attempt_not_conflict(tmp_path, monkeypatch):
+    """P-002 09:10: «продолжить» после блокера 1.2a — «задача не создана (conflict)»: задача вернулась в
+    очередь с тем же номером попытки, а ключ повтора занят непринятой задачей с другим текстом."""
+    w = _tick_world(tmp_path, monkeypatch)
+    old = _ptask_with_old_task(w, monkeypatch, "1.2a", "не сдано", "блокер")
+    w.st.project_update(w.pid, status="идёт")                    # «продолжить P-002»
+    getattr(w.projects.step_unblock_tasks, "__wrapped__", w.projects.step_unblock_tasks)(w.pid)
+    out = w.tick()
+    assert not any("conflict" in x for x in out["say"])
+    t = next(x for x in w.st.ptasks(w.pid) if x["key"] == "1.2a")
+    assert t["status"] == "идёт" and t["task_id"] != old and t["attempts"] == 1
+    assert out["start"] == [t["task_id"]]
+
+
+def test_tasks_waiting_button_before_update_are_restarted_after_continue(tmp_path, monkeypatch):
+    """T-0025/T-0026: ждали кнопку до обновления, «стоп» их остановил; после «продолжить» — новые попытки,
+    прежние задачи ни место, ни ключ повтора не держат."""
+    w = _tick_world(tmp_path, monkeypatch)
+    old = _ptask_with_old_task(w, monkeypatch, "1.3", "остановлена", "идёт")
+    w.st.project_update(w.pid, status="идёт")
+    started = w.tick()["start"] + w.tick()["start"]              # остановленная — в очередь, попытка 1
+    t = next(x for x in w.st.ptasks(w.pid) if x["key"] == "1.3")
+    assert t["task_id"] != old and t["attempts"] == 1 and started == [t["task_id"]]
+
+
+def test_occupied_retry_key_heals_itself_without_owner_message(tmp_path, monkeypatch):
+    """Уже записанное состояние (до правки): задача в очереди, ключ её попытки занят другой задачей —
+    планировщик сам берёт следующую попытку, владельцу «conflict» не пишет."""
+    w = _tick_world(tmp_path, monkeypatch)
+    old = _ptask_with_old_task(w, monkeypatch, "1.2a", "не сдано", "ждёт")
+    out = w.tick()
+    assert out["say"] == [] and out["start"] == []
+    assert next(x for x in w.st.ptasks(w.pid) if x["key"] == "1.2a")["attempts"] == 1
+    out = w.tick()
+    t = next(x for x in w.st.ptasks(w.pid) if x["key"] == "1.2a")
+    assert t["task_id"] != old and out["start"] == [t["task_id"]] and out["say"] == []
+
+
+def test_crash_after_task_created_then_other_text_does_not_make_twin(tmp_path, monkeypatch):
+    """Защита от двойника: ядро упало после создания задачи, при повторе хода текст задачи другой
+    (изменилась выжимка памяти), прежняя задача жива — вторая задача НЕ создаётся, «conflict» как раньше."""
+    w = _tick_world(tmp_path, monkeypatch)
+    old = _ptask_with_old_task(w, monkeypatch, "1.2a", "создана", "ждёт")   # жива, к пункту не привязана
+    n = len(w.st._x("SELECT id FROM tasks").fetchall())
+    out = w.tick()
+    assert out["start"] == [] and any("conflict" in x for x in out["say"])
+    assert len(w.st._x("SELECT id FROM tasks").fetchall()) == n               # двойника нет
+    t = next(x for x in w.st.ptasks(w.pid) if x["key"] == "1.2a")
+    assert t["attempts"] == 0 and t["status"] == "ждёт"
+    assert w.st.task(old)["status"] == "создана"
+
+
+def test_same_text_after_crash_continues_the_live_task(tmp_path, monkeypatch):
+    """Ядро упало после создания задачи, текст тот же — продолжается та же задача (как раньше)."""
+    w = _tick_world(tmp_path, monkeypatch)
+    from core import projects
+    monkeypatch.setattr(projects, "memory_excerpt", lambda pid: "")
+    p = w.st.project(w.pid)
+    w.st.ptask_update(w.pid, "1.1", status="принята")
+    w.st.ptask_add(w.pid, 1, "1.4", "уголок", "Модуль уголка.", [], ["тесты"], "план проекта", "plan")
+    t = next(x for x in w.st.ptasks(w.pid) if x["key"] == "1.4")
+    old, _ = w.st.create_task_limited(projects._task_text(w.st, p, 1, t), 50, key=f"{w.pid}:1.4:0")
+    out = w.tick()
+    assert out["start"] == [old]
+
+
+def test_one_next_attempt_per_tick(tmp_path, monkeypatch):
+    """Не больше одного перехода к следующей попытке за ход планировщика — без петли."""
+    w = _tick_world(tmp_path, monkeypatch)
+    _ptask_with_old_task(w, monkeypatch, "1.2a", "не сдано", "ждёт")
+    w.st.ptask_add(w.pid, 1, "1.3", "уголок", "Модуль уголка.", [], ["тесты"], "план проекта", "plan")
+    old3, _ = w.st.create_task_limited("старый уголок", 50, key=f"{w.pid}:1.3:0")
+    w.st.update_task(old3, status="остановлена")
+    out = w.tick()
+    att = {x["key"]: x["attempts"] for x in w.st.ptasks(w.pid)}
+    assert att["1.2a"] + att["1.3"] == 1 and out["say"] == []
+    started = out["start"] + w.tick()["start"] + w.tick()["start"]
+    assert len(started) == 2 and old3 not in started
+
+
+def test_old_buttons_of_stopped_project_tasks_start_nothing(tmp_path, monkeypatch):
+    """T-0025/T-0026 ждали кнопку, «стоп <проект>» их остановил: старая кнопка ничего не запускает."""
+    w = _tick_world(tmp_path, monkeypatch)
+    st = w.st
+    tid, _ = st.create_task_limited("задача проекта ждёт кнопку", 50)
+    st.card_update(tid, project=w.pid, plan_hash="h" * 64, awaiting={"gen": 2, "plan_hash": "h" * 64})
+    st.update_task(tid, status="ждёт разрешения")
+    assert tid in st.stop_project(w.pid)
+    assert st.task(tid)["status"] == "остановлена"
+    assert st.decide(tid, "yes", "h" * 8, 77) == "not_waiting"
+    assert st.approval(tid, 2) is None
+    assert st.exec_begin(tid, 2, 50) == "stopped"                 # и последняя проверка перед запуском
+
+
+def test_continue_gives_one_more_council_round_then_blocker_again(tmp_path, monkeypatch):
+    """Решение владельца 12.12: «продолжить» после блокера — новая попытка и ещё один круг исправления
+    советом; провал после этого круга — снова блокер; следующий круг — только по новому «продолжить»."""
+    w = _tick_world(tmp_path, monkeypatch)
+    st, pid = w.st, w.pid
+    old = _ptask_with_old_task(w, monkeypatch, "1.2a", "не сдано", "блокер")
+    st.ptask_update(pid, "1.2a", rewritten=1)                       # задача от совета: круг потрачен
+    st.project_update(pid, status="идёт")                          # «продолжить»
+    getattr(w.projects.step_unblock_tasks, "__wrapped__", w.projects.step_unblock_tasks)(pid)
+    t = next(x for x in st.ptasks(pid) if x["key"] == "1.2a")
+    assert t["rewritten"] == 0 and t["attempts"] == 1 and t["status"] == "ждёт"
+    new = w.tick()["start"][0]
+    st.update_task(new, status="не сдано")                         # провал → круг совета, не блокер
+    out = w.tick()
+    assert [r["key"] for r in out["rewrite"]] == ["1.2a"] and out["state"] != "blocked"
+    apply = getattr(w.projects.step_apply_rewrite, "__wrapped__", w.projects.step_apply_rewrite)
+    apply(pid, "1.2a", {"tasks": [ptask("1.2ab", "труба заново")], "why": "иначе"})
+    t2 = next(x for x in st.ptasks(pid) if x["key"] == "1.2ab")
+    assert t2["rewritten"] == 1                                    # задача от совета — круг потрачен
+    tid2 = w.tick()["start"][0]
+    st.update_task(tid2, status="не сдано")
+    out = w.tick()
+    assert out["state"] == "blocked" and out["rewrite"] == []      # снова блокер, без нового круга
+
+
+def test_old_council_tasks_keep_their_spent_round(tmp_path):
+    """Совместимость: задачи совета, созданные до правки (origin 'rewrite', rewritten=0), — круг потрачен."""
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
+    st.ptask_add(pid, 1, "1.2a", "т", "т", [], [], "совет: переделка", "rewrite")
+    st.ptask_add(pid, 1, "1.3", "т", "т", [], [], "план проекта", "plan")
+    assert st.migrate_rewritten() == 1 and st.migrate_rewritten() == 0
+    r = {t["key"]: t["rewritten"] for t in st.ptasks(pid)}
+    assert r == {"1.2a": 1, "1.3": 0}

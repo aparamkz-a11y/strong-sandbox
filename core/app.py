@@ -110,8 +110,16 @@ MANDATE_WORDS = {"мандат", "/мандат", "/mandate"}
 REVOKE_WORDS = {"отозвать мандат", "/отозвать_мандат", "/revoke"}
 
 
+FILES_CB_RE = re.compile(r"^(fy|fn):(T-\d{4})$")
+FILES_RE = re.compile(r"^/(файлы_да|файлы_нет)\s+(T-\d{4})$")
+
+
 def callback_text(data: str) -> str:
-    """Кнопка карточки → команда владельца: «da:T-0001:хеш» → «/да T-0001 хеш»."""
+    """Кнопка карточки → команда владельца: «da:T-0001:хеш» → «/да T-0001 хеш»;
+    вопрос о файлах: «fy:T-0001» → «/файлы_да T-0001»."""
+    f = FILES_CB_RE.fullmatch(data or "")
+    if f:
+        return f"/{'файлы_да' if f.group(1) == 'fy' else 'файлы_нет'} {f.group(2)}"
     m = CALLBACK_RE.fullmatch(data or "")
     if not m:
         return ""
@@ -140,6 +148,9 @@ def route(text: str) -> tuple[str, str]:
     if S.LAUNCH and plain in REVOKE_WORDS:
         return "revoke", ""
     if S.LAUNCH:
+        f = FILES_RE.match(" ".join(t.split()).lower().replace("t-", "T-"))
+        if f:
+            return "files", f"{'yes' if f.group(1) == 'файлы_да' else 'no'} {f.group(2)}"
         for kind, rx in (("approve", APPROVE_RE), ("decline", DECLINE_RE)):
             m = rx.match(" ".join(t.split()))
             if m:
@@ -390,9 +401,14 @@ def step_new_task(text: str, key: str | None = None, turn_id: int | None = None,
         return {"ok": True, "task_id": task_id, "existing": True}
     event("task_created", task_id=task_id)
     if S.LAUNCH:
-        files = store.attach_pending(task_id, S.ATTACH_PENDING_SEC)
-        if files:
-            store.log(task_id, "вложения", files=[f["name"] for f in files])
+        # файл — в задачу только с явной связью (решение владельца 12.12): подпись к файлу в сообщении,
+        # из которого поставлена задача, или это сообщение — ответ на сообщение с файлом / на «Файл получен».
+        # Остальные ждущие файлы ядро предложит вопросом «Взять файл … в эту задачу?» (launch.files_offer).
+        src = turn_id if turn_id else (int(key[4:]) if key and key.startswith("upd:") else None)
+        if src is not None:
+            files = store.attach_linked(task_id, [src, store.reply_target(src)], S.ATTACH_PENDING_SEC)
+            if files:
+                store.log(task_id, "вложения", files=[f["name"] for f in files], link="подпись или ответ")
     return {"ok": True, "task_id": task_id, "existing": False}
 
 
@@ -566,11 +582,12 @@ def handle_update(update_id: int) -> str:
                       "Не сохранил: в документе похоже на ключ, пароль или номер карты — такое в память не пишу.")
             return "memory"
         if not text:
-            lines.append("Напишите, что с ним сделать, — я поставлю задачу, результат пришлю файлом.")
-            step_send(chat_id, " ".join(lines))
+            lines.append("Напишите, что с ним сделать (можно ответом на это сообщение), — я поставлю задачу, "
+                         "результат пришлю файлом.")
+            step_send_file_ack(chat_id, " ".join(lines), update_id)
             return "file"
         if got["failed"]:
-            step_send(chat_id, " ".join(lines))
+            step_send_file_ack(chat_id, " ".join(lines), update_id)
 
     if not text and S.LAUNCH and step_has_voice(update_id):
         text = launch.transcribe(update_id)       # локально, роль voice без сети
@@ -581,6 +598,10 @@ def handle_update(update_id: int) -> str:
         kind, arg = route(text)
         if kind == "pair":
             kind = "chat"
+    if kind == "files":
+        yes, task_id = arg.split(" ", 1)
+        step_send(chat_id, launch.decide_files(task_id, yes == "yes"))
+        return kind
     if kind in ("approve", "decline"):
         task_id, _, h = arg.partition(" ")
         step_send(chat_id, launch.decide(task_id, "yes" if kind == "approve" else "no", h or None, update_id))
@@ -663,6 +684,12 @@ def handle_update(update_id: int) -> str:
                        + (f" Модель вернётся примерно в {when} по Астане." if when else "")
                        + " Работают команды: «статус», «стоп», «продолжить», «задача: …».")
     return "fallback"
+
+
+@DBOS.step()
+def step_send_file_ack(chat_id: int, text: str, update_id: int) -> None:
+    mid = tg.send(chat_id, text)
+    store.save_msg_ref(mid, update_id, None, by_bot=True)
 
 
 @DBOS.step()
@@ -910,7 +937,8 @@ def files_note() -> str:
         return ""
     return ("[STRONG вложения владельца, ещё не в задаче: " + "; ".join(f"{f['name']} ({kb(f['size'])})"
                                                                        for f in pending[:10])
-            + ". Задача, которую ты поставишь, получит их; результат будет файлами.]")
+            + ". Файл попадёт в задачу, только если он подписан задачей, задача — ответ на сообщение с файлом, "
+              "или владелец ответит «Да» на вопрос ядра «Взять файл в эту задачу?». Результат будет файлами.]")
 
 
 def from_owner(user_id, chat_id, chat_type: str) -> bool:
@@ -961,6 +989,8 @@ def poll_loop(stop_event: threading.Event) -> None:
                 chat = msg.get("chat") or {}
                 user_id, chat_id, chat_type = sender.get("id", 0), chat.get("id", 0), chat.get("type", "")
                 store.save_update(uid, chat_id, chat_type, user_id, text)
+                if S.LAUNCH and not u.get("callback_query"):     # для связи «ответ на сообщение с файлом»
+                    store.save_msg_ref(msg.get("message_id"), uid, (msg.get("reply_to_message") or {}).get("message_id"))
                 if voice and not text and voice.get("file_id"):
                     store.save_voice(uid, str(voice["file_id"])[:300], int(voice.get("duration") or 0))
                 if S.LAUNCH and not u.get("callback_query"):
@@ -1111,6 +1141,7 @@ def main() -> None:
         bind_launch()
         store.release_dead_leases()
         store.mark_flow_v2()
+        store.migrate_rewritten()
     config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}"}
     DBOS(config=config)
     install_redaction()

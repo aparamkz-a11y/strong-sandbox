@@ -119,6 +119,7 @@ WORK_RESULT_EXT = (".xlsx", ".docx", ".pdf", ".md")
 WORK_MAX_FILE = 20 * 1024 * 1024
 WORK_MAX_TOTAL = 50 * 1024 * 1024
 WORK_MAX_RESULTS = 10
+FILES_WAIT_SEC = _int("STRONG_FILES_WAIT_SEC", 600)   # ответ на «Взять файл … в эту задачу?» — до 10 минут
 ATTACH_PENDING_SEC = 24 * 3600              # файл без задачи прикрепляется к задаче, поставленной в течение суток
 RENDER_TIMEOUT_SEC = _int("STRONG_RENDER_TIMEOUT_SEC", 5 * 60)
 OFFICE_PYTHON = os.environ.get("STRONG_OFFICE_PYTHON", "/opt/strong/office-venv/bin/python")

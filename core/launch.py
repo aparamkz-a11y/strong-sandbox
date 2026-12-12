@@ -1101,6 +1101,8 @@ def launch_flow(task_id: str) -> str:
         tr = projects.triage(task_id)          # единый реестр: дубль / противоречие / задача проекта
         if tr != "continue":
             return tr
+        if files_offer(task_id) == "stopped":  # ждущие файлы без явной связи — только по «Да» владельца
+            return "stopped"
     c = council(task_id)
     if c != "agreed":
         return c
@@ -1209,6 +1211,96 @@ DECIDE_REPLY = {
 def step_decide(task_id: str, decision: str, hash_prefix, update_id: int) -> str:
     r = ctx.store.decide(task_id, decision, hash_prefix, update_id)
     ctx.store.log(task_id, "решение владельца", decision=decision, result=r)
+    return r
+
+
+# ---------------------------------------------------------------- файл в задачу — только с явной связью
+FILES_REPLY = {"ok_yes": "Беру файлы в задачу {t}.", "ok_no": "Хорошо, задача {t} — без файла.",
+               "late": "Время ответа вышло — файл в задачу {t} не взят. Он ждёт следующую задачу (до суток).",
+               "already": "Ответ по файлам задачи {t} уже принят.", "none": "Задача {t} не спрашивала о файлах.",
+               "stopped": "Задача {t} уже остановлена или завершена — файл не взят."}
+
+
+@DBOS.step()
+def step_files_offer(task_id: str) -> bool:
+    """Задача создана без явной связи с файлом, а ждущие файлы есть: один вопрос со списком и кнопками
+    «Да — все» / «Нет». Задача ждёт ответа до 10 минут (план совета строится на полном входе), слот не
+    занят. К задачам проекта файлы не прикрепляются и вопрос не задаётся."""
+    st = ctx.store
+    card = st.card(task_id)
+    if card.get("project") or card.get("files_offer") or st.task_files(task_id):
+        return bool(card.get("files_offer")) and not card["files_offer"].get("answer")
+    pending = st.pending_files(S.ATTACH_PENDING_SEC)
+    if not pending:
+        return False
+    st.files_offer(task_id, [f["id"] for f in pending], int(time.time()) + S.FILES_WAIT_SEC)
+    names = ", ".join(f"«{f['name']}»" for f in pending[:10])
+    st.log(task_id, "вопрос о файлах", files=[f["name"] for f in pending[:10]])
+    chat = ctx.owner_chat()
+    if chat:
+        word = "файл" if len(pending) == 1 else "файлы"
+        ctx.tg.send(chat, f"{task_id}: взять {word} {names} в эту задачу? Жду ответа {S.FILES_WAIT_SEC // 60} минут, "
+                          "потом задача пойдёт без файла.",
+                    [[("Да — все", f"fy:{task_id}"), ("Нет", f"fn:{task_id}")]])
+    return True
+
+
+@DBOS.step()
+def step_files_state(task_id: str) -> str:
+    """yes | no | wait | timeout | stopped — состояние ответа (срок проверяет база)."""
+    st = ctx.store
+    offer = st.card(task_id).get("files_offer") or {}
+    if (st.task(task_id) or {}).get("status") in ctx_final():
+        return "stopped"
+    if offer.get("answer"):
+        return offer["answer"]
+    if time.time() > offer.get("deadline", 0):
+        r = st.files_answer(task_id, "timeout", S.ATTACH_PENDING_SEC)
+        return "timeout" if r == "timeout" else (st.card(task_id).get("files_offer") or {}).get("answer", "timeout")
+    return "wait"
+
+
+@DBOS.step()
+def step_files_done(task_id: str, state: str) -> None:
+    st = ctx.store
+    offer = st.card(task_id).get("files_offer") or {}
+    taken = st.task_files(task_id)
+    st.log(task_id, "ответ о файлах", answer=state, files=[f["name"] for f in taken])
+    chat = ctx.owner_chat()
+    if state == "timeout" and chat:
+        names = [f["name"] for f in st._files(f"WHERE id IN ({','.join('?' * len(offer.get('ids') or [0]))})",
+                                               tuple(offer.get("ids") or [0]))]
+        word = "Файл" if len(names) == 1 else "Файлы"
+        ctx.tg.send(chat, f"{task_id}: {word} {', '.join(f'«{n}»' for n in names)} в задачу не взят"
+                          f"{'ы' if len(names) > 1 else ''} — ответа не было {S.FILES_WAIT_SEC // 60} минут.")
+
+
+def files_offer(task_id: str) -> str:
+    if not step_files_offer(task_id):
+        return "continue"
+    while True:
+        state = step_files_state(task_id)
+        if state == "stopped":
+            return "stopped"
+        if state != "wait":
+            step_files_done(task_id, state)
+            return "continue"
+        DBOS.recv("files", timeout_seconds=30)
+
+
+def decide_files(task_id: str, yes: bool) -> str:
+    """Ответ владельца на вопрос о файлах (из процесса его сообщения)."""
+    r = step_decide_files(task_id, "yes" if yes else "no")
+    if r == "ok":
+        DBOS.send(f"task-{task_id}", "files", topic="files")
+        r = "ok_yes" if yes else "ok_no"
+    return FILES_REPLY[r].format(t=task_id)
+
+
+@DBOS.step()
+def step_decide_files(task_id: str, answer: str) -> str:
+    r = ctx.store.files_answer(task_id, answer, S.ATTACH_PENDING_SEC)
+    ctx.store.log(task_id, "решение владельца о файлах", answer=answer, result=r)
     return r
 
 

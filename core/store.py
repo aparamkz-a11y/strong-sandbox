@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS files (
     size INTEGER, path TEXT, sha256 TEXT, error TEXT, task_id TEXT, ts INTEGER NOT NULL,
     UNIQUE (update_id, file_id));
 -- ПРОЕКТНЫЙ РЕЖИМ (только добавлением; старые таблицы не меняются)
+-- файл — в задачу только с явной связью: номер сообщения Telegram у сообщения владельца (и на что оно ответ),
+-- у сообщения бота «Файл получен» — сообщение владельца с файлом
+CREATE TABLE IF NOT EXISTS msg_refs (
+    message_id INTEGER PRIMARY KEY, update_id INTEGER NOT NULL, reply_to INTEGER, by_bot INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS mandates (
     id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, version INTEGER NOT NULL, text TEXT NOT NULL,
     sha256 TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, approved_at INTEGER,
@@ -489,6 +493,66 @@ class Store:
         self._x("INSERT OR IGNORE INTO files(update_id,file_id,name,size,ts) VALUES(?,?,?,?,?)",
                 (update_id, file_id, name, size, int(time.time())))
 
+    def save_msg_ref(self, message_id, update_id: int, reply_to=None, by_bot: bool = False) -> None:
+        if isinstance(message_id, int):
+            self._x("INSERT OR IGNORE INTO msg_refs(message_id,update_id,reply_to,by_bot) VALUES(?,?,?,?)",
+                    (message_id, update_id, reply_to if isinstance(reply_to, int) else None, int(by_bot)))
+
+    def reply_target(self, update_id: int) -> int | None:
+        """Сообщение владельца — ответ (reply) на сообщение с файлом или на сообщение бота о получении файла:
+        номер обновления, в котором пришёл файл."""
+        row = self._x("SELECT reply_to FROM msg_refs WHERE update_id=? AND by_bot=0", (update_id,)).fetchone()
+        if not row or row[0] is None:
+            return None
+        t = self._x("SELECT update_id FROM msg_refs WHERE message_id=?", (row[0],)).fetchone()
+        return t[0] if t else None
+
+    def attach_linked(self, task_id: str, update_ids: list[int], max_age: int) -> list[dict]:
+        """Прикрепить к задаче ждущие файлы только из этих сообщений (подпись или ответ на сообщение с файлом)."""
+        ids = [int(u) for u in update_ids if u is not None]
+        if ids:
+            marks = ",".join("?" * len(ids))
+            with self.tx() as c:
+                c.execute(f"UPDATE files SET task_id=? WHERE task_id IS NULL AND path IS NOT NULL AND ts>=? "
+                          f"AND update_id IN ({marks})", (task_id, int(time.time()) - max_age, *ids))
+        return self.task_files(task_id)
+
+    def files_offer(self, task_id: str, ids: list[int], deadline: int) -> None:
+        with self.tx() as c:
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            if not data.get("files_offer"):
+                data["files_offer"] = {"ids": ids, "deadline": deadline, "answer": None}
+                c.execute("INSERT INTO cards(task_id,data,updated_at) VALUES(?,?,?) ON CONFLICT(task_id) DO UPDATE "
+                          "SET data=excluded.data, updated_at=excluded.updated_at",
+                          (task_id, json.dumps(data, ensure_ascii=False), int(time.time())))
+
+    def files_answer(self, task_id: str, answer: str, max_age: int) -> str:
+        """Ответ на вопрос «Взять файл … в эту задачу?» одной транзакцией: yes | no — от владельца (только до
+        срока), timeout — срок вышел (ставит ядро). Возвращает ok | late | already | none | stopped.
+        «yes» прикрепляет предложенные файлы, если они ещё ждут (в другую задачу не ушли, сутки не прошли)."""
+        now = int(time.time())
+        with self.tx() as c:
+            row = c.execute("SELECT data FROM cards WHERE task_id=?", (task_id,)).fetchone()
+            data = json.loads(row[0]) if row else {}
+            offer = data.get("files_offer")
+            if not offer:
+                return "none"
+            if offer.get("answer"):
+                return "late" if offer["answer"] == "timeout" else "already"
+            trow = c.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not trow or trow[0] in FINAL:
+                return "stopped"
+            late = answer != "timeout" and now > offer["deadline"]
+            offer["answer"] = "timeout" if late else answer
+            if offer["answer"] == "yes" and offer["ids"]:
+                marks = ",".join("?" * len(offer["ids"]))
+                c.execute(f"UPDATE files SET task_id=? WHERE task_id IS NULL AND path IS NOT NULL AND ts>=? "
+                          f"AND id IN ({marks})", (task_id, now - max_age, *offer["ids"]))
+            c.execute("UPDATE cards SET data=?, updated_at=? WHERE task_id=?",
+                      (json.dumps(data, ensure_ascii=False), now, task_id))
+            return "late" if late else ("timeout" if answer == "timeout" else "ok")
+
     def update_files(self, update_id: int) -> list[dict]:
         return self._files("WHERE update_id=? ORDER BY id", (update_id,))
 
@@ -716,6 +780,21 @@ class Store:
             c.execute("UPDATE mandates SET status='отозван', revoked_at=? WHERE status='действует'",
                       (int(time.time()),))
             return rows
+
+    def migrate_rewritten(self) -> int:
+        """Один раз: задачи проекта, созданные советом до правки 12.12 (origin 'rewrite', rewritten=0), получают
+        rewritten=1 — прежний смысл «круг совета на неё уже потрачен» сохраняется."""
+        with self.tx() as c:
+            if c.execute("SELECT 1 FROM kv WHERE key='ptask_rewritten_v2'").fetchone():
+                return 0
+            n = c.execute("UPDATE project_tasks SET rewritten=1 WHERE origin='rewrite' AND rewritten=0").rowcount
+            c.execute("INSERT INTO kv(key,value) VALUES('ptask_rewritten_v2','1')")
+            return n
+
+    def task_by_key(self, key: str) -> dict | None:
+        """Задача, занявшая ключ повтора (id, статус) — или None."""
+        row = self._x("SELECT id, status FROM tasks WHERE idem_key=?", (key,)).fetchone()
+        return {"id": row[0], "status": row[1]} if row else None
 
     def mark_flow_v2(self) -> int:
         """Номер первой задачи с ходом ПРОЕКТНОГО РЕЖИМА (сверка с проектами, мандат, пересчёт формул).

@@ -140,6 +140,7 @@ from . import gitops, prompts, schemas  # noqa: E402
 PROJECT_RE = re.compile(r"^\s*(?:/проект|проект)\s*[:\-]\s*", re.I)
 ORDER_SOURCES = {"telegram", "hermes"}      # разъём «входящее поручение»: другие источники — после подключения
 ACTIVE = ("совет", "ждёт утверждения", "идёт", "пауза", "остановлен", "блокер")
+from .store import FINAL as FINAL_TASK  # noqa: E402  — закончившиеся задачи (не сдана, остановлена, …)
 ARCH_PURPOSES = {"project_plan": "project_plan", "project_review": "review", "stage_verdict": "verdict",
                  "rewrite": "rewrite", "triage": "triage"}
 
@@ -586,7 +587,9 @@ def step_tick(pid: str, no: int) -> dict:
                 st.ptask_update(pid, t["key"], status="блокер")
                 _note(st, pid, t["key"], "ветку этапа изменили не через ядро — вливать поверх нельзя")
         elif status in FAIL_REDO:
-            if t["rewritten"] or t["origin"] == "rewrite":
+            # круг переделки советом израсходован (rewritten=1: задача уже от совета или круг был) — блокер;
+            # новый круг — только по «продолжить» владельца (step_unblock_tasks: rewritten=0)
+            if t["rewritten"]:
                 st.ptask_update(pid, t["key"], status="блокер")
                 _note(st, pid, t["key"], f"не принята и после переделки советом ({t['task_id']}: {status})")
             else:
@@ -632,6 +635,7 @@ def step_tick(pid: str, no: int) -> dict:
     ready = [t for t in tasks if t["status"] == "ждёт" and t["stage_no"] <= no
              and all(by_key.get(d, {}).get("status") == "принята" for d in t["deps"])]
     budget = p["budget"]
+    moved = False                    # переход к следующей попытке из-за занятого ключа — не больше одного за ход
     for t in ready:
         if running >= S.PROJECT_SLOTS or over:
             break
@@ -645,8 +649,25 @@ def step_tick(pid: str, no: int) -> dict:
                 out["say"].append(f"{pid} «{p['name']}»: на сегодня потолок запусков исполнителя проекта "
                                   f"({budget['fires_per_day']}) исчерпан — продолжу завтра сам.")
             break
-        tid, why = st.create_task_limited(_task_text(st, p, no, t), S.MAX_TASKS_PER_DAY,
-                                          key=f"{pid}:{t['key']}:{t['attempts']}")
+        key = f"{pid}:{t['key']}:{t['attempts']}"
+        tid, why = st.create_task_limited(_task_text(st, p, no, t), S.MAX_TASKS_PER_DAY, key=key)
+        if why in ("conflict", "existing"):
+            # ключ повтора этой попытки уже занят. Следующая попытка — только если занявшая задача закончена
+            # (не сдана, остановлена, ошибка, …) и не текущая «идущая» задача этого пункта; не больше одного
+            # перехода за ход. Живая задача (ядро упало после её создания) — прежний отказ «conflict»:
+            # защита от двойника.
+            old = st.task_by_key(key) or {}
+            done = old.get("status") in FINAL_TASK and not (old.get("id") == t["task_id"] and t["status"] == "идёт")
+            if done:
+                if moved:
+                    break                       # второй переход за ход — на следующем ходе
+                moved = True
+                st.ptask_update(pid, t["key"], attempts=t["attempts"] + 1)
+                st.log(pid, "новая попытка задачи", key=t["key"], why=why, old=old.get("id"), was=old.get("status"))
+                continue
+            if why == "conflict":
+                tid = None                      # живая задача с другим текстом — отказ, как раньше
+            # «existing» и задача жива — та же задача после сбоя ядра: продолжаем её (как раньше)
         if not tid:
             if _once(st, pid, "global"):
                 out["say"].append(f"{pid} «{p['name']}»: " + {"limit": "на сегодня общий потолок задач исчерпан.",
@@ -698,6 +719,7 @@ def step_apply_rewrite(pid: str, key: str, data: dict | None) -> None:
         deps = [d for d in t["deps"] if d in old["deps"] or d in keys]
         st.ptask_add(pid, old["stage_no"], t["key"].strip(), t["title"], t["text"], deps, t["criteria"],
                      "совет: переделка", "rewrite")
+        st.ptask_update(pid, t["key"].strip(), rewritten=1)     # круг совета на неё уже потрачен
     st.ptask_update(pid, key, status="переписана")
     replaced = st.card(pid).get("replaced") or {}
     replaced[key] = keys
@@ -880,7 +902,9 @@ def step_unblock_tasks(pid: str) -> None:
     st = ctx().store
     for t in st.ptasks(pid):
         if t["status"] == "блокер":
-            st.ptask_update(pid, t["key"], status="ждёт", rewritten=1)
+            # «продолжить» после блокера (решение владельца 12.12): новая попытка (новый ключ повтора — прежний
+            # занят непринятой задачей) и ещё один круг исправления советом; провал после него — снова блокер
+            st.ptask_update(pid, t["key"], status="ждёт", rewritten=0, attempts=t["attempts"] + 1)
 
 
 def run_stages(pid: str) -> str:

@@ -110,7 +110,7 @@ class World:
             self.next_id += 1
             fid = f"doc-{uid}"
             self.tg_files[fid] = data
-            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}}
+            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}, "message_id": uid}
             if photo:
                 msg["photo"] = [{"file_id": f"{fid}-small", "file_size": 10, "width": 90},
                                 {"file_id": fid, "file_size": len(data), "width": 800}]
@@ -121,11 +121,15 @@ class World:
             self.updates.append({"update_id": uid, "message": msg})
             return uid
 
-    def say(self, user: int, text: str = "", voice: bool = False):
+    def say(self, user: int, text: str = "", voice: bool = False, reply_to: int | None = None):
+        """reply_to — номер сообщения, на которое это ответ (у сообщений владельца номер = update_id,
+        у сообщений бота — message_id из W.sent)."""
         with self.lock:
             uid = self.next_id
             self.next_id += 1
-            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}}
+            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}, "message_id": uid}
+            if reply_to is not None:
+                msg["reply_to_message"] = {"message_id": reply_to}
             if voice:
                 msg["voice"] = {"file_id": f"voice-{uid}", "duration": 4}
             else:
@@ -363,8 +367,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/sendMessage"):
             assert data["chat_id"] == OWNER
             with W.lock:
-                W.sent.append({"text": data["text"], "markup": data.get("reply_markup")})
-            return self._json(200, {"ok": True})
+                mid = 900000 + len(W.sent)
+                W.sent.append({"text": data["text"], "markup": data.get("reply_markup"), "message_id": mid})
+            return self._json(200, {"ok": True, "result": {"message_id": mid}})
         if u.path.endswith("/answerCallbackQuery"):
             return self._json(200, {"ok": True})
         if u.path.endswith("/chat/completions"):
