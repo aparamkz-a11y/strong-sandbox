@@ -944,3 +944,21 @@ def test_all_schemas_pass_codex_strict_mode():
     assert strict_problems({"type": "object", "properties": {"a": {"type": "string"}}, "required": []})
     assert strict_problems({"type": "object", "properties": {"a": {"type": "string", "minLength": 1}},
                             "required": ["a"], "additionalProperties": False})
+
+
+def test_stage_merge_repeated_after_restart_gives_same_result(push_world):
+    """Ядро перезапустили посреди шага вливания (после push, до записи результата): повтор шага — тот же итог,
+    без второго слияния и без ложного «ветку сдвинули». Чужой сдвиг ветки — по-прежнему «moved»."""
+    g = push_world.gitops
+    task_sha = push_world.run("T-0010", ["ok"])
+    base = g.rev("origin/main")
+    head = g.stage_create("stage/p-002-1", base)
+    res, merged = g.stage_merge("stage/p-002-1", head, task_sha, "P-002 задача 1.1 (T-0010)", 1796500000)
+    assert res == "ok" and g.remote_sha("stage/p-002-1") == merged
+    # повтор того же шага: в базе ядра прежняя вершина
+    assert g.stage_merge("stage/p-002-1", head, task_sha, "P-002 задача 1.1 (T-0010)", 1796500000) == ("ok", merged)
+    # повтор после записи вершины, до отметки «принята»: задача уже в ветке — второго слияния нет
+    assert g.stage_merge("stage/p-002-1", merged, task_sha, "P-002 задача 1.1 (T-0010)", 1796500001) == ("ok", merged)
+    assert g.remote_sha("stage/p-002-1") == merged
+    other = push_world.run("T-0011", ["ok"])
+    assert g.stage_merge("stage/p-002-1", head, other, "P-002 задача 1.2 (T-0011)", 1796500002) == ("moved", merged)

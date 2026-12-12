@@ -304,8 +304,21 @@ def stage_merge(branch: str, expect_head: str, task_sha: str, message: str, when
     d = repo()
     current = remote_sha(branch)
     if current != expect_head:
+        if current:
+            # повтор шага после перезапуска ядра: этот же шаг уже влил задачу (родители — прежняя вершина и
+            # коммит задачи) — тот же итог, а не «ветку сдвинули»
+            fetch()
+            try:
+                parents = git("rev-list", "--parents", "-n", "1", current, repo=d).decode().split()[1:]
+            except GitError:
+                parents = []
+            if parents == [expect_head, task_sha]:
+                return "ok", current
         return "moved", current or ""
     fetch()
+    if subprocess.run(["git", "-C", str(d), "merge-base", "--is-ancestor", task_sha, expect_head],
+                      capture_output=True, timeout=60, env=dict(os.environ)).returncode == 0:
+        return "ok", expect_head          # повтор после перезапуска: задача уже в ветке этапа — второго слияния нет
     r = subprocess.run(["git", "-C", str(d), "merge-tree", "--write-tree", "--no-messages", "--name-only",
                         expect_head, task_sha], capture_output=True, timeout=120, env=dict(os.environ))
     lines = r.stdout.decode(errors="replace").split("\n")

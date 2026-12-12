@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, gitops, launch, memory, projects, roles, settings as S
+from . import clients, flag, flagkeeper, gitops, launch, memory, projects, recovery, roles, settings as S
 from .store import FINAL, Store
 
 log = logging.getLogger("strong")
@@ -686,6 +686,36 @@ def handle_update(update_id: int) -> str:
     return "fallback"
 
 
+def startup_migrate() -> None:
+    """Разовый перенос процессов проектов прежних версий (recovery.migrate). Повтор после сбоя безопасен."""
+    try:
+        moved = recovery.migrate(store, projects.remember)
+        if moved:
+            event("dbos_migrated", items=moved)
+    except Exception as e:
+        log.exception("перенос процессов прежних версий")
+        event("dbos_recovery_error", error=str(e)[:300])
+
+
+def startup_watchdog(stop_event: threading.Event) -> None:
+    """Сторож: у проектов в работе и незавершённых задач есть живой процесс. Через S.WATCHDOG_DELAY после
+    запуска: поднятые процессы успевают запустить свои; копия ядра, прожившая секунды (двойной перезапуск
+    при установке), сторожа не запускает."""
+    if stop_event.wait(S.WATCHDOG_DELAY):
+        return
+    try:
+        w = recovery.watchdog(store, FINAL)
+        if w["projects"] or w["tasks"]:
+            event("dbos_orphans", projects=w["projects"], tasks=w["tasks"])
+            log.warning("процессы без хода после обновления: проекты %s, задачи %s", w["projects"], w["tasks"])
+        chat = owner_chat()
+        if w["lines"] and chat:
+            tg.send(chat, "\n".join(w["lines"]))
+    except Exception as e:                          # сторож не должен мешать ядру работать
+        log.exception("проверка процессов после обновления")
+        event("dbos_recovery_error", error=str(e)[:300])
+
+
 @DBOS.step()
 def step_send_file_ack(chat_id: int, text: str, update_id: int) -> None:
     mid = tg.send(chat_id, text)
@@ -1142,15 +1172,21 @@ def main() -> None:
         store.release_dead_leases()
         store.mark_flow_v2()
         store.migrate_rewritten()
-    config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}"}
+    # Постоянная версия приложения: DBOS поднимает ждущие процессы только своей версии (recovery.py).
+    config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}",
+                          "application_version": recovery.APP_VERSION}
     DBOS(config=config)
     install_redaction()
     DBOS.launch()   # незавершённые процессы продолжатся с невыполненного шага
     install_redaction()
+    if S.LAUNCH:
+        startup_migrate()
     stop_event = threading.Event()
     threading.Thread(target=flag_loop, args=(stop_event,), daemon=True).start()
     if S.LAUNCH and S.DAILY:     # сводка владельцу в 09:00 по Астане и копия знаний раз в сутки
         threading.Thread(target=projects.daily_loop, args=(stop_event,), daemon=True, name="strong-daily").start()
+    if S.LAUNCH:
+        threading.Thread(target=startup_watchdog, args=(stop_event,), daemon=True, name="strong-watchdog").start()
     server = ThreadingHTTPServer(("127.0.0.1", S.CORE_HTTP_PORT), CoreAPI)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("ядро запущено")

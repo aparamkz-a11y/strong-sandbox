@@ -354,10 +354,10 @@ def step_decide_project(pid: str, decision: str, hash_prefix, update_id: int) ->
 def decide_project(pid: str, decision: str, hash_prefix, update_id: int) -> str:
     r = step_decide_project(pid, decision, hash_prefix, update_id)
     if r == "ok":
-        DBOS.send(f"project-{pid}", "yes", topic="project")
+        DBOS.send(_wf(pid), "yes", topic="project")
         return f"Проект {pid} утверждён. Запускаю этап 1 — дальше сам, вам — только о главном."
     if r.startswith("Проект") and "отменён" in r:
-        DBOS.send(f"project-{pid}", "no", topic="project")
+        DBOS.send(_wf(pid), "no", topic="project")
     return r
 
 
@@ -1039,9 +1039,15 @@ def step_go_project(pid: str) -> str:
     return f"{pid} «{p['name']}» продолжает работу с того же места."
 
 
+def _wf(pid: str) -> str:
+    """Текущий процесс проекта (после переноса процессов — форк; отметка в базе)."""
+    from . import recovery
+    return recovery.project_wf(ctx().store, pid)
+
+
 def wake(pid: str) -> None:
     try:
-        DBOS.send(f"project-{pid}", "wake", topic="wake")
+        DBOS.send(_wf(pid), "wake", topic="wake")
     except Exception:
         pass
 

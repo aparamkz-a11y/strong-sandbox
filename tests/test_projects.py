@@ -726,3 +726,87 @@ def test_old_council_tasks_keep_their_spent_round(tmp_path):
     assert st.migrate_rewritten() == 1 and st.migrate_rewritten() == 0
     r = {t["key"]: t["rewritten"] for t in st.ptasks(pid)}
     assert r == {"1.2a": 1, "1.3": 0}
+
+
+# ======================================================================== процессы между обновлениями (recovery.py)
+def test_project_of_old_version_is_moved_and_continues_p001_closed(env):
+    """После обновления (другая версия приложения) проект продолжает с того же места: форк на постоянную версию,
+    прежний процесс отменён; «стоп», «продолжить», wake идут в форк. P-001 (висит) — закрыт, не поднят."""
+    import sqlite3
+    core = env["start"](STRONG_APP_VERSION="old-test", STRONG_WATCHDOG_DELAY="1")
+    env["pair"]()
+    L.W.project_plans = [dict(PPLAN, name="черновик"), PPLAN]
+    L.W.exec_fn = module_exec
+    L.W.exec_delay = 1.5
+    L.W.say(OWNER, "Проект: черновик каталога в песочнице.")
+    L.W.wait_sent("P-001 · проект «черновик»", timeout=60)                   # не утверждён — висит
+    L.W.say(OWNER, "Проект: справочник металлопроката в песочнице. Этап 1 — модули, этап 2 — таблица.")
+    card = L.W.wait_sent("P-002 · проект «справочник»", timeout=60)
+    L.W.press(OWNER, card["markup"]["inline_keyboard"][0][0]["callback_data"])
+    L.W.wait_sent("Проект P-002 утверждён")
+    core.kill()                                                             # обновление посреди работы
+    core.wait()
+    n = len(L.W.sent)
+    env["start"](STRONG_WATCHDOG_DELAY="1")                                 # новая (постоянная) версия
+    end = time.time() + 60
+    while time.time() < end and not env["rows"]("SELECT value FROM kv WHERE key='project_wf:P-002'"):
+        time.sleep(0.2)
+    assert env["rows"]("SELECT value FROM kv WHERE key='project_wf:P-002'")[0][0] == "project-P-002.2"
+    assert env["rows"]("SELECT status FROM projects WHERE id='P-001'")[0][0] == "отменён"
+    db = sqlite3.connect(env["state"] / "dbos.sqlite")
+    st = dict(db.execute("SELECT workflow_uuid, status || ' ' || application_version FROM workflow_status "
+                         "WHERE workflow_uuid LIKE 'project-%'").fetchall())
+    assert st["project-P-001"].startswith("CANCELLED") and st["project-P-002"].startswith("CANCELLED")
+    assert st["project-P-002.2"].endswith("strong-core-1")
+    # доигрывается до запуска задач; «стоп» и «продолжить» — через отметку текущего процесса
+    jobs = len(L.W.jobs)
+    end = time.time() + 120
+    while time.time() < end and not any(j["job"]["kind"] == "claude-exec" for j in L.W.jobs[jobs:]):
+        time.sleep(0.2)
+    assert any(j["job"]["kind"] == "claude-exec" for j in L.W.jobs[jobs:])
+    L.W.say(OWNER, "стоп справочник")
+    L.W.wait_sent("Проект P-002 остановлен", after=n, timeout=30)
+    L.W.exec_delay = 0.3
+    L.W.say(OWNER, "продолжить справочник")
+    L.W.wait_sent("продолжает работу с того же места", after=n)
+    L.W.wait_sent("P-002 «справочник»: этап 1 «модули расчёта веса» готов ✅", after=n, timeout=300)
+    texts = "\n".join(m["text"] for m in L.W.sent[n:])
+    assert "процесс проекта не поднят" not in texts                         # сторож: сирот нет
+    assert "P-001" not in texts
+    db.close()
+
+
+def test_watchdog_reports_orphan_project_and_stops_orphan_tasks(tmp_path, monkeypatch):
+    """Сторож: проект в работе без живого процесса — строка владельцу (данные целы); незавершённая задача без
+    процесса — «остановлена» (обычная — в строке владельцу, задачу проекта планировщик поставит заново);
+    завершённый процесс и живой процесс текущей версии — не сироты."""
+    from types import SimpleNamespace
+    from core import recovery
+    from core.store import FINAL, Store
+    st = Store(tmp_path / "c.sqlite")
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
+    st.project_update(pid, status="идёт")
+    gone = st.project_create("старый", "цель", "o/r", "public", "t")
+    st.project_update(gone, status="готов")
+    alive_t, _ = st.create_task_limited("живая", 50)
+    lost_t, _ = st.create_task_limited("сирота", 50)
+    old_t, _ = st.create_task_limited("старой версии", 50)
+    proj_t, _ = st.create_task_limited("задача проекта", 50)
+    done_t, _ = st.create_task_limited("процесс завершён", 50)
+    for t in (alive_t, lost_t, old_t, proj_t, done_t):
+        st.update_task(t, status="идёт")
+    st.card_update(proj_t, project=pid)
+    wf = {f"task-{alive_t}": ("PENDING", recovery.APP_VERSION), f"task-{old_t}": ("PENDING", "e736"),
+          f"task-{done_t}": ("SUCCESS", recovery.APP_VERSION), f"project-{pid}": ("PENDING", "e736")}
+    monkeypatch.setattr(recovery, "_status", lambda w: SimpleNamespace(status=wf[w][0], app_version=wf[w][1])
+                        if w in wf else None)
+    w = recovery.watchdog(st, FINAL)
+    assert w["projects"] == [pid] and sorted(w["tasks"]) == sorted([lost_t, old_t, proj_t])
+    assert w["lines"][0] == f"{pid}: после обновления процесс проекта не поднят — нужна правка архитектора. Данные целы."
+    assert lost_t in w["lines"][1] and old_t in w["lines"][1] and proj_t not in w["lines"][1]
+    assert st.task(alive_t)["status"] == "идёт" and st.task(done_t)["status"] == "идёт"
+    assert st.task(lost_t)["status"] == "остановлена" and st.task(proj_t)["status"] == "остановлена"
+    # отметка текущего процесса: проект перенесён — смотрим форк
+    st.set(f"project_wf:{pid}", f"project-{pid}.2")
+    wf[f"project-{pid}.2"] = ("PENDING", recovery.APP_VERSION)
+    assert recovery.watchdog(st, FINAL) == {"lines": [], "projects": [], "tasks": []}
