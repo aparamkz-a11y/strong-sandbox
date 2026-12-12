@@ -1,0 +1,1 @@
+{"task_id": "T-0029", "status": "готово", "summary": "Добавлена функция angle_mass с проверкой аргументов и расчётом массы равнополочного уголка, а также тесты к ней.", "files": ["sandbox/angle.py", "tests/sandbox/test_angle.py"], "tests": "42 passed"}
