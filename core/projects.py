@@ -782,6 +782,9 @@ def step_stage_done(pid: str, no: int, verdicts: dict, ci: str, pr: str) -> None
     st.log(pid, "этап готов", stage=no, pr=pr, ci=ci)
     remember(st, pid, f"этап {no}", f"готов: {stage['title'][:100]}; CI — {ci}; PR этапа → main: {pr}",
              "оба архитектора (проверка этапа)")
+    if launch.wishes_of(verdicts):            # пожелания проверки этапа — в память и отчёт, приёмку не блокируют
+        remember(st, pid, f"пожелания проверки этапа {no}", "; ".join(x[:300] for x in launch.wishes_of(verdicts)),
+                 "оба архитектора (проверка этапа)")
     tasks = [t for t in st.ptasks(pid, no) if t["status"] == "принята"]
     chat = ctx().owner_chat()
     if chat:
@@ -791,6 +794,7 @@ def step_stage_done(pid: str, no: int, verdicts: dict, ci: str, pr: str) -> None
             f"Проверки: CI — {launch.CI_TEXT.get(ci, ci)}; GPT — {verdicts['gpt']['verdict']}; "
             f"Claude — {verdicts['claude']['verdict']}",
             f"Claude: {verdicts['claude'].get('summary', '')[:300]}",
+            *launch.wishes_line(verdicts),
             f"PR этапа → main: {pr}",
             "Влить — через STRONG MERGE, когда сочтёте нужным. Следующий этап начинаю от этой ветки."]))
 

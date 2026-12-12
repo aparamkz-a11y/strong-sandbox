@@ -930,3 +930,41 @@ def test_waiting_for_busy_arch_slot_charges_nothing(tmp_path, monkeypatch):
     st.card_update(solo, arch_calls=S.MAX_ARCH_CALLS_PER_TASK)
     assert start(solo, f"{solo}-plan1", slots, spec)["status"] == "budget"
     assert st.leases() == {}
+
+
+def test_verdict_wishes_rules_in_prompts_schema_and_project_memory(tmp_path, monkeypatch):
+    """Пожелания проверки: схема (ответ прежнего вида — без пожеланий — принимается), правила в заданиях совета
+    и проверки, пожелания задачи проекта — в память проекта, приёмку не блокируют."""
+    from types import SimpleNamespace
+    from core import launch, projects, prompts, schemas
+    from core.store import Store
+    old = schemas.parse("verdict", {"verdict": "ПРИНЯТЬ", "remarks": [], "summary": "ок"})
+    assert old["wishes"] == []
+    card = {"text": "калькулятор"}
+    vp = prompts.verdict_prompt(card, {}, "", None, "зелёный", 1)
+    assert "результат неверен на входах из диапазона" in vp and "в wishes" in vp and "10**400" in vp
+    assert "реалистичные для предметной области значения" in vp and "Строгость внутри диапазонов не снижай" in vp
+    assert "wishes" in prompts.work_verdict_prompt(card, {}, None, [], 1)
+    assert prompts.RANGE_RULE in prompts.plan_prompt(card, [], "", None, [])
+    assert prompts.RANGE_RULE in prompts.review_prompt(card, {}, [], "")
+    assert prompts.RANGE_RULE in prompts.project_plan_prompt("п", "o/r", "public", [], "", None, [])
+    assert prompts.RANGE_RULE in prompts.project_review_prompt("п", {}, "")
+    assert prompts.RANGE_RULE in prompts.rewrite_prompt({"goal": "ц"}, {"key": "1.1"}, "не сдано", "")
+    st = Store(tmp_path / "c.sqlite")
+    monkeypatch.setattr(launch, "ctx", SimpleNamespace(store=st, tg=None, owner_chat=lambda: None,
+                                                       is_stopped=lambda: False, event=lambda *a, **k: None))
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
+    tid, _ = st.create_task_limited("задача", 50)
+    st.card_update(tid, project=pid, ptask="1.2a")
+    mem, woke = [], []
+    monkeypatch.setattr(projects, "remember", lambda s, p, topic, text, source: mem.append((p, topic, text)))
+    monkeypatch.setattr(projects, "wake", lambda p: woke.append(p))
+    deliver = getattr(launch.step_deliver, "__wrapped__", launch.step_deliver)
+    v = {"gpt": {"verdict": "ПРИНЯТЬ", "remarks": [], "summary": "ок", "wishes": ["10**309 — вне диапазона"]},
+         "claude": {"verdict": "ПРИНЯТЬ", "remarks": [], "summary": "ок", "wishes": []}}
+    deliver(tid, v, "success")
+    assert st.task(tid)["status"] == "сдана" and woke == [pid]
+    assert mem == [(pid, "пожелания проверки 1.2a", f"{tid}: GPT: 10**309 — вне диапазона")]
+    mem.clear()
+    deliver(tid, {w: dict(x, wishes=[]) for w, x in v.items()}, "success")
+    assert mem == []                                               # пожеланий нет — память не трогаем

@@ -386,6 +386,7 @@ def step_deliver_work(task_id: str, verdicts: dict) -> None:
         f"Проверка: GPT — {verdicts['gpt']['verdict']}; Claude — {verdicts['claude']['verdict']}",
         f"GPT: {verdicts['gpt'].get('summary', '')[:200]}",
         f"Claude: {verdicts['claude'].get('summary', '')[:200]}",
+        *wishes_line(verdicts),
         "Файлы: " + ", ".join(names) + " — ниже. В GitHub ничего не отправлялось.",
         *([f"Формулы не пересчитаны в: {', '.join(sorted(card['recalc_failed']))} — файл отдан как есть, "
            "значения посчитает Excel при открытии."] if card.get("recalc_failed") else []),
@@ -1037,6 +1038,16 @@ def step_review_input(task_id: str) -> dict:
     return {"diff": gitops.diff_text(card["task_base"], card["pushed_sha"]), "report": card.get("report")}
 
 
+def wishes_of(verdicts: dict) -> list[str]:
+    """Пожелания проверки (не блокируют приёмку): «GPT: …», «Claude: …»."""
+    return [f"{WHO.get(w, w)}: {x}" for w, v in verdicts.items() for x in (v.get("wishes") or [])][:10]
+
+
+def wishes_line(verdicts: dict) -> list[str]:
+    w = wishes_of(verdicts)
+    return [("Пожелания проверки (приёмку не блокируют): " + "; ".join(x[:200] for x in w))[:900]] if w else []
+
+
 @DBOS.step()
 def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
     st = ctx.store
@@ -1046,6 +1057,10 @@ def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
     chat = ctx.owner_chat()
     if card.get("project"):
         from . import projects
+        if wishes_of(verdicts):                   # пожелания — в память проекта, приёмку не блокируют
+            projects.remember(st, card["project"], f"пожелания проверки {card.get('ptask') or task_id}",
+                              f"{task_id}: " + "; ".join(x[:300] for x in wishes_of(verdicts)),
+                              "оба архитектора (проверка задачи)")
         projects.wake(card["project"])
         return
     if chat:
@@ -1056,6 +1071,7 @@ def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
             f"GPT — {verdicts['gpt']['verdict']}; Claude — {verdicts['claude']['verdict']}",
             f"GPT: {verdicts['gpt'].get('summary', '')[:200]}",
             f"Claude: {verdicts['claude'].get('summary', '')[:200]}",
+            *wishes_line(verdicts),
             f"PR: {card.get('pr')}",
             usage_text(task_id),
             "Влить может только владелец (STRONG MERGE)."]))

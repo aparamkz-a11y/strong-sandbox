@@ -47,7 +47,8 @@ REVIEW = _obj({                     # ответ архитектора Claude �
 
 VERDICT = _obj({                    # проверка результата
     "verdict": {"type": "string", "enum": ["ПРИНЯТЬ", "ДОРАБОТАТЬ"]},
-    "remarks": _arr(10),
+    "remarks": _arr(10),             # только блокирующее: основание для доработки
+    "wishes": _arr(10),              # пожелания (в т. ч. входы вне диапазонов): в отчёт и память, приёмку не блокируют
     "summary": {"type": "string", "maxLength": 400},
 })
 
@@ -148,6 +149,8 @@ def parse(kind: str, raw) -> dict:
             raw = json.loads(m.group(0))
         except ValueError:
             raise SchemaError("ответ — не JSON") from None
+    if kind == "verdict" and isinstance(raw, dict) and "wishes" not in raw:
+        raw = dict(raw, wishes=[])                   # ответ прежнего вида (без пожеланий) — как раньше
     _check(raw, SCHEMAS[kind], kind)
     if kind == "plan":
         ct = raw["continues_task"].strip()

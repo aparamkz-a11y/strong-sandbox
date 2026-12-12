@@ -785,7 +785,7 @@ def test_verdict_blocking_only_and_exec_retries_after_one_denial():
     from core import prompts
     card = {"text": "задача: калькулятор"}
     v = prompts.verdict_prompt(card, {"goal": "x"}, "diff", None, "ok", 2)
-    assert prompts.VERDICT_RULE in v and "summary" in prompts.VERDICT_RULE
+    assert prompts.VERDICT_RULE in v and "wishes" in prompts.VERDICT_RULE   # пожелания — отдельным полем (12.12)
     e = prompts.exec_prompt("T-0001", 1, card, {"goal": "x"}, [], ["sandbox/"])
     assert "Claude Code отклонил одну команду" in e and prompts.VERDICT_RULE not in e
 

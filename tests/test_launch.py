@@ -884,3 +884,23 @@ def test_hidden_commands_in_message_are_not_executed(env):
     assert not marker.exists()
     assert env["rows"]("SELECT count(*) FROM tasks")[0][0] == 0
     assert all("ghs_" not in t and "sk-ant" not in t for t in W.texts())
+
+
+def test_out_of_range_remark_goes_to_wishes_and_task_accepted_in_range_error_reworks(env):
+    """Правило проверки по реальным пределам: замечание только про вход вне диапазона (в wishes) — задача принята,
+    замечание — в отчёте владельцу; ошибка на входе из диапазона (в remarks) — доработка, как раньше."""
+    wish = {"verdict": "ПРИНЯТЬ", "remarks": [], "summary": "сделано по плану",
+            "wishes": ["round_tube_mass(10**400, 1, 1e-200) — OverflowError; вход вне диапазона"]}
+    bad = {"verdict": "ДОРАБОТАТЬ", "remarks": ["лист 1000×2000×5 мм: масса 7,85 кг вместо 78,5 кг"],
+           "summary": "неверно", "wishes": []}
+    W.verdicts = lambda who, n: wish if who == "gpt" else (bad if n == 1 else ACCEPT)
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "задача: калькулятор")
+    approve("T-0001")
+    card = approve("T-0001", after=len(W.sent))                    # доработка 1: ошибка в диапазоне
+    assert "доработка 1" in card["text"] and "Claude: лист 1000×2000×5 мм" in card["text"]
+    assert "10**400" not in card["text"]                           # пожелание не стало замечанием
+    done = W.wait_sent("T-0001 готово ✅")["text"]
+    assert "Пожелания проверки (приёмку не блокируют): GPT: round_tube_mass(10**400" in done
+    env["wait_status"]("T-0001", "сдана")
