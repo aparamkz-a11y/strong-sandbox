@@ -44,12 +44,24 @@ def test_diameter_lower_bound():
     assert call(outer_diameter_mm=1, wall_mm=0.1) > 0
 
 
+# Причина отказа для каждого класса недопустимых значений
+REASON_TYPE = "нужно число"
+REASON_FINITE = "конечным"
+REASON_POSITIVE = "положительным"
+REASON_RANGE = "вне диапазона"
+
+
 @pytest.mark.parametrize("name", NAMES)
-@pytest.mark.parametrize("bad", [0, -1, -0.5, math.nan, math.inf, -math.inf, "5", True, False,
-                                 None, 10**400, 1e-308])
-def test_invalid_values(name, bad):
-    with pytest.raises(ValueError, match=name):
+@pytest.mark.parametrize("bad,reason", [
+    (0, REASON_POSITIVE), (-1, REASON_POSITIVE), (-0.5, REASON_POSITIVE),
+    (math.nan, REASON_FINITE), (math.inf, REASON_FINITE), (-math.inf, REASON_FINITE),
+    ("5", REASON_TYPE), (True, REASON_TYPE), (False, REASON_TYPE), (None, REASON_TYPE),
+    (10**400, REASON_RANGE), (1e-308, REASON_RANGE),
+])
+def test_invalid_values(name, bad, reason):
+    with pytest.raises(ValueError, match=name) as exc:
         call(**{name: bad})
+    assert reason in str(exc.value)
 
 
 @pytest.mark.parametrize("name,bad", [
@@ -59,8 +71,9 @@ def test_invalid_values(name, bad):
     ("density_kg_m3", 499), ("density_kg_m3", 25001),
 ])
 def test_out_of_range(name, bad):
-    with pytest.raises(ValueError, match=name):
+    with pytest.raises(ValueError, match=name) as exc:
         call(**{name: bad})
+    assert REASON_RANGE in str(exc.value)
 
 
 @pytest.mark.parametrize("d,t", [(60, 30), (60, 31), (10, 5), (10, 6)])
