@@ -44,15 +44,19 @@ class Telegram:
         return self._call("getUpdates", "GET", timeout + 10,
                           params={"offset": offset, "timeout": timeout, "allowed_updates": allowed})["result"]
 
-    def send(self, chat_id: int, text: str, buttons: list | None = None) -> None:
-        """buttons — ряды кнопок [(надпись, данные)], крепятся к последней части сообщения."""
+    def send(self, chat_id: int, text: str, buttons: list | None = None) -> int | None:
+        """buttons — ряды кнопок [(надпись, данные)], крепятся к последней части сообщения.
+        Возвращает номер последнего отправленного сообщения (или None)."""
         parts = [text[i:i + 3900] for i in range(0, max(len(text), 1), 3900)]  # лимит Telegram — 4096
+        mid = None
         for n, part in enumerate(parts):
             body = {"chat_id": chat_id, "text": part, "disable_web_page_preview": True}
             if buttons and n == len(parts) - 1:
                 body["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row]
                                                             for row in buttons]}
-            self._call("sendMessage", "POST", 30, json=body)
+            res = self._call("sendMessage", "POST", 30, json=body).get("result")
+            mid = res.get("message_id") if isinstance(res, dict) else None
+        return mid
 
     def send_document(self, chat_id: int, filename: str, data: bytes, caption: str = "") -> None:
         """Файл результата владельцу (до 50 МБ — потолок Telegram для ботов)."""

@@ -194,6 +194,24 @@ def test_work_result_of_wrong_type_goes_to_rework(env):
     assert {d["filename"] for d in wait_docs(2)} == {"itog.xlsx", "otchet.docx"}
 
 
+def test_work_without_files_rework_quotes_executor_report(env):
+    """3.10.1 (T-0019): исполнитель вернул только report.json — в замечании доработки его собственные слова."""
+    def stop_then_work(job, tree):
+        if job["gen"] == 1:
+            tree["report.json"] = json.dumps({"task_id": job["task_id"], "status": "не готово",
+                                              "summary": "в файле нет столбца с ценой"}, ensure_ascii=False)
+        else:
+            work_exec(job, tree)
+    L.W.plans = [WORK_PLAN]
+    L.W.exec_fn = stop_then_work
+    start_work_task(env)
+    approve("T-0001")
+    card2 = approve("T-0001", after=len(L.W.sent))
+    assert "в output/ нет файлов результата" in card2["text"]
+    assert "исполнитель написал в report.json: не готово — в файле нет столбца с ценой" in card2["text"]
+    L.W.wait_sent("T-0001 готово ✅", timeout=60)
+
+
 def test_file_without_text_waits_for_instruction(env):
     env["start"]()
     env["pair"]()
@@ -322,3 +340,43 @@ def test_stop_during_work_kills_roles_and_sends_nothing(env, phase):
     time.sleep(3)
     assert len(L.W.jobs) == jobs_before and L.W.docs == []
     assert "T-0001 готово" not in "\n".join(L.W.texts())
+
+
+def _recalculated(name: str, data: bytes) -> bytes:
+    """Поддельный LibreOffice: книга «пересчитана» — в ней появилась отметка, видная владельцу и проверяющим."""
+    wb = openpyxl.load_workbook(io.BytesIO(data))
+    wb.active["Z1"] = "пересчитано 11600"
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_work_excel_formulas_recalculated_before_review_and_delivery(env):
+    """3.10.2: книги результата пересчитываются в разборе — проверяющие видят значения, владелец получает
+    пересчитанную книгу; входной файл владельца не пересчитывается."""
+    L.W.plans = [WORK_PLAN]
+    L.W.exec_fn = work_exec
+    seen = []
+    L.W.recalc = lambda name, data: (seen.append(name), _recalculated(name, data))[1]
+    start_work_task(env)
+    approve("T-0001")
+    done = L.W.wait_sent("T-0001 готово ✅", timeout=60)["text"]
+    assert "не пересчитаны" not in done
+    got = {d["filename"]: d["data"] for d in wait_docs(2)}
+    assert openpyxl.load_workbook(io.BytesIO(got["itog.xlsx"])).active["Z1"].value == "пересчитано 11600"
+    assert seen == ["itog.xlsx"]                          # только результат, не prais.xlsx владельца
+    verdict = next(j for j in L.W.jobs if j["job"]["kind"] == "codex" and "-verdict" in j["job"]["job_id"])
+    assert "пересчитано 11600" in verdict["files"]["prompt.txt"].decode()
+
+
+def test_work_excel_recalc_failure_delivers_original_and_says_so(env):
+    L.W.plans = [WORK_PLAN]
+    L.W.exec_fn = work_exec
+    L.W.recalc = lambda name, data: "LibreOffice: код 1"
+    start_work_task(env)
+    approve("T-0001")
+    done = L.W.wait_sent("T-0001 готово ✅", timeout=60)["text"]
+    assert "Формулы не пересчитаны в: itog.xlsx" in done
+    got = {d["filename"]: d["data"] for d in wait_docs(2)}
+    ws = openpyxl.load_workbook(io.BytesIO(got["itog.xlsx"])).active
+    assert ws["B2"].value == 11600.0 and ws["Z1"].value is None

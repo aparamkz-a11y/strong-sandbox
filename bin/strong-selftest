@@ -1970,6 +1970,8 @@ def task_facts(task_id: str) -> None:
             with tarfile.open(tar_path) as tf:
                 members = [m for m in tf.getmembers() if m.isfile()]
                 rep = next((m for m in members if m.name.endswith(f"strong-report/{task_id}.json")), None)
+                if rep is None:     # «работа»: отчёт исполнителя — report.json в корне архива
+                    rep = next((m for m in members if m.name.lstrip("./") == "report.json"), None)
                 report = tf.extractfile(rep).read(2000).decode(errors="replace") if rep else "нет отчёта"
         except (OSError, tarfile.TarError) as e:
             row(None, "архив исполнителя", tar_path.name, f"не читается: {type(e).__name__}")

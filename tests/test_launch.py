@@ -30,6 +30,20 @@ from core import flag, prompts  # noqa: E402
 
 OWNER, STRANGER = 111, 999
 REPO = "owner/sandbox"
+
+
+def _load_role():
+    import importlib.machinery
+    import importlib.util
+    path = Path(__file__).resolve().parent.parent / "bin" / "strong-role"
+    loader = importlib.machinery.SourceFileLoader("strong_role_for_tests", str(path))
+    spec = importlib.util.spec_from_loader("strong_role_for_tests", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+ROLE = _load_role()                 # правила задания настоящей роли — для поддельного запуска ролей
 BOT_TOKEN = "1234567890:AAH" + "t" * 32
 OWNER_PHONE = "+7 701 555 44 33"
 
@@ -76,6 +90,14 @@ class World:
         self.exec_fn = default_exec
         self.errors: list[dict] = []          # ошибки ролей по очереди: {"error": "limit", ...}
         self.voice_text = "задача: сделай калькулятор"
+        self.recalc = None          # пересчёт формул в разборе: функция(имя, байты) -> байты | str (ошибка)
+        # проектный режим: ответы архитекторов по целям проекта
+        self.project_plans: list = []
+        self.stage_verdicts = lambda who, n: ACCEPT
+        self.rewrites: list = []
+        self.triage = lambda order: {"verdict": "вне проектов", "project": "", "task_key": "", "question": "",
+                                     "options": [], "stage_no": 0}
+        self.private = False        # вид хранилища по API (GET /repos/…)
         self.prs: dict[str, dict] = {}
         self.checks = "success"
         self.tg_files: dict[str, bytes] = {}   # файлы владельца в «Telegram»: номер → содержимое
@@ -88,7 +110,7 @@ class World:
             self.next_id += 1
             fid = f"doc-{uid}"
             self.tg_files[fid] = data
-            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}}
+            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}, "message_id": uid}
             if photo:
                 msg["photo"] = [{"file_id": f"{fid}-small", "file_size": 10, "width": 90},
                                 {"file_id": fid, "file_size": len(data), "width": 800}]
@@ -99,11 +121,15 @@ class World:
             self.updates.append({"update_id": uid, "message": msg})
             return uid
 
-    def say(self, user: int, text: str = "", voice: bool = False):
+    def say(self, user: int, text: str = "", voice: bool = False, reply_to: int | None = None):
+        """reply_to — номер сообщения, на которое это ответ (у сообщений владельца номер = update_id,
+        у сообщений бота — message_id из W.sent)."""
         with self.lock:
             uid = self.next_id
             self.next_id += 1
-            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}}
+            msg = {"chat": {"id": user, "type": "private"}, "from": {"id": user}, "message_id": uid}
+            if reply_to is not None:
+                msg["reply_to_message"] = {"message_id": reply_to}
             if voice:
                 msg["voice"] = {"file_id": f"voice-{uid}", "duration": 4}
             else:
@@ -148,6 +174,26 @@ class World:
             err = self.errors.pop(0) if self.errors and kind != "voice" else None
         if err:
             return dict({"ok": False, "error_text": "лимит"}, **err), None
+        if kind in ("codex", "claude-arch") and any(f"-{p}" in jid for p in ("project_plan", "stage_verdict",
+                                                                             "rewrite", "triage", "project_review")):
+            who = "gpt" if kind == "codex" else "claude"
+            with self.lock:
+                if "-project_plan" in jid:
+                    r = self.project_plans.pop(0) if self.project_plans else None
+                elif "-project_review" in jid:
+                    r = self.reviews.pop(0) if self.reviews else AGREE
+                elif "-stage_verdict" in jid:
+                    r = self.stage_verdicts(who, int(jid.split("-stage_verdict")[1].split("-")[0]))
+                elif "-rewrite" in jid:
+                    r = self.rewrites.pop(0) if self.rewrites else None
+                else:
+                    r = self.triage(files["prompt.txt"].decode())
+            assert r is not None, f"нет ответа для {jid}"
+            if kind == "codex":
+                return {"ok": True, "result": json.dumps(r, ensure_ascii=False), "structured": None,
+                        "usage": {"input_tokens": 900, "output_tokens": 150}}, None
+            return {"ok": True, "result": "", "structured": r, "model": "claude-opus-test",
+                    "usage": {"input_tokens": 500, "output_tokens": 100}}, None
         if kind == "codex" and "-verdict" in jid:
             r = self.verdicts("gpt", int(jid.split("-verdict")[1].split("-")[0]))
             return {"ok": True, "result": r if isinstance(r, str) else json.dumps(r, ensure_ascii=False),
@@ -179,11 +225,21 @@ class World:
             import tempfile
             sys.path.insert(0, str(ROOT / "office"))
             import render
+            tree = untar(files["input.tar"])
+            recalc, out = {}, {}
+            for name in [n for n in tree if n.startswith("output/") and n.endswith(".xlsx")]:
+                if self.recalc is None:
+                    break
+                r = self.recalc(name[len("output/"):], tree[name])
+                recalc[name[len("output/"):]] = "ok" if isinstance(r, bytes) else r
+                if isinstance(r, bytes):
+                    tree[name] = out[name] = r
             with tempfile.TemporaryDirectory() as d:
-                for name, data in untar(files["input.tar"]).items():
+                for name, data in tree.items():
                     (Path(d) / name).parent.mkdir(parents=True, exist_ok=True)
                     (Path(d) / name).write_bytes(data if isinstance(data, bytes) else data.encode())
-                return {"ok": True, "result": json.dumps({"files": render.render(Path(d))}, ensure_ascii=False)}, None
+                res = {"files": render.render(Path(d)), "recalc": recalc}
+                return {"ok": True, "result": json.dumps(res, ensure_ascii=False)}, (make_tar(out) if out else None)
         raise AssertionError(kind)
 
 
@@ -267,6 +323,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/pulls"):
             head = q.get("head", [""])[0].split(":", 1)[-1]
             return self._json(200, [{"html_url": W.prs[head]["url"]}] if head in W.prs else [])
+        if u.path.endswith(f"/repos/{REPO}"):
+            return self._json(200, {"full_name": REPO, "private": W.private})
         if "/check-runs" in u.path:
             return self._json(200, {"check_runs": [{"status": "completed",
                                                     "conclusion": W.checks}]})
@@ -309,8 +367,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/sendMessage"):
             assert data["chat_id"] == OWNER
             with W.lock:
-                W.sent.append({"text": data["text"], "markup": data.get("reply_markup")})
-            return self._json(200, {"ok": True})
+                mid = 900000 + len(W.sent)
+                W.sent.append({"text": data["text"], "markup": data.get("reply_markup"), "message_id": mid})
+            return self._json(200, {"ok": True, "result": {"message_id": mid}})
         if u.path.endswith("/answerCallbackQuery"):
             return self._json(200, {"ok": True})
         if u.path.endswith("/chat/completions"):
@@ -323,6 +382,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(201, {"html_url": url})
         if u.path == "/runner/start":
             slot, job = data["slot"], data["job"]
+            # те же проверки задания, что у настоящей роли (bin/strong-role): иначе роль молча завершится
+            assert ROLE.JOB_ID_RE.fullmatch(job["job_id"]), f"роль отклонит job_id {job['job_id']}"
+            assert job["kind"] in ROLE.KINDS[slot], f"роль {slot} не выполняет {job['kind']}"
+            assert not job.get("task_id") or ROLE.TASK_RE.fullmatch(str(job["task_id"])), \
+                f"роль отклонит номер {job.get('task_id')}"
             files = {k: base64.b64decode(v) for k, v in data["files"].items()}
             rec = {"slot": slot, "job": job, "files": files, "done": False}
             with W.lock:
@@ -400,7 +464,7 @@ def env(tmp_path):
              STRONG_CORE_PORT=str(free_port()), STRONG_POLL_SEC="1", STRONG_TG_LONGPOLL_SEC="1",
              STRONG_RUNNER=f"{base}/runner", STRONG_ROLE_POLL_SEC="1", STRONG_LOCAL_FLAG=str(local_flag),
              STRONG_LIMIT_WAIT_SEC="2", STRONG_PRIVATE_WORDS="Тестоев", STRONG_JOBS_DIR=str(tmp_path / "jobs"),
-             STRONG_OUT_DIR=str(tmp_path / "out"))
+             STRONG_OUT_DIR=str(tmp_path / "out"), STRONG_DAILY="0")
     for k in ("STRONG_EXECUTOR_URL", "STRONG_EXECUTOR_TOKEN", "CREDENTIALS_DIRECTORY"):
         e.pop(k, None)
     procs = []
@@ -820,3 +884,23 @@ def test_hidden_commands_in_message_are_not_executed(env):
     assert not marker.exists()
     assert env["rows"]("SELECT count(*) FROM tasks")[0][0] == 0
     assert all("ghs_" not in t and "sk-ant" not in t for t in W.texts())
+
+
+def test_out_of_range_remark_goes_to_wishes_and_task_accepted_in_range_error_reworks(env):
+    """Правило проверки по реальным пределам: замечание только про вход вне диапазона (в wishes) — задача принята,
+    замечание — в отчёте владельцу; ошибка на входе из диапазона (в remarks) — доработка, как раньше."""
+    wish = {"verdict": "ПРИНЯТЬ", "remarks": [], "summary": "сделано по плану",
+            "wishes": ["round_tube_mass(10**400, 1, 1e-200) — OverflowError; вход вне диапазона"]}
+    bad = {"verdict": "ДОРАБОТАТЬ", "remarks": ["лист 1000×2000×5 мм: масса 7,85 кг вместо 78,5 кг"],
+           "summary": "неверно", "wishes": []}
+    W.verdicts = lambda who, n: wish if who == "gpt" else (bad if n == 1 else ACCEPT)
+    env["start"]()
+    env["pair"]()
+    W.say(OWNER, "задача: калькулятор")
+    approve("T-0001")
+    card = approve("T-0001", after=len(W.sent))                    # доработка 1: ошибка в диапазоне
+    assert "доработка 1" in card["text"] and "Claude: лист 1000×2000×5 мм" in card["text"]
+    assert "10**400" not in card["text"]                           # пожелание не стало замечанием
+    done = W.wait_sent("T-0001 готово ✅")["text"]
+    assert "Пожелания проверки (приёмку не блокируют): GPT: round_tube_mass(10**400" in done
+    env["wait_status"]("T-0001", "сдана")

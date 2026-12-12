@@ -122,8 +122,23 @@ def test_guard_local_log_append_only_and_no_secrets(guard):
 @pytest.fixture()
 def role(tmp_path):
     jobs, out, home, bindir = tmp_path / "jobs", tmp_path / "out", tmp_path / "home", tmp_path / "bin"
-    for d in (jobs / "exec1", jobs / "arch-claude", out, home, bindir):
+    for d in (jobs / "exec1", jobs / "arch-claude", jobs / "arch-gpt", out, home, bindir):
         d.mkdir(parents=True)
+    codex = bindir / "codex"            # поддельный Codex: схему проверяет по правилам строгого режима
+    codex.write_text(f"""#!{sys.executable}
+import json, sys
+sys.path.insert(0, {str(ROOT / "tests")!r})
+from strict_schema import strict_problems
+args = sys.argv[1:]
+schema = json.load(open(args[args.index("--output-schema") + 1]))
+bad = strict_problems(schema)
+if bad:
+    print(json.dumps({{"type": "turn.failed", "error": {{"message": "Invalid schema: " + "; ".join(bad)}}}}))
+    sys.exit(1)
+open(args[args.index("-o") + 1], "w").write(json.dumps({{"ok": True}}))
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 7, "output_tokens": 3}}}}))
+""")
+    codex.chmod(0o755)
     fake = bindir / "claude"
     fake.write_text(f"""#!{sys.executable}
 import json, os, sys
@@ -605,6 +620,16 @@ def test_selftest_task_facts_reads_core_db(tmp_path, monkeypatch):
     assert "проверка путей ядром | пропущено в отправку | sandbox/b5/сводка.md" in text
     assert "прокси выхода" in text
     assert "секретный текст владельца" not in text
+    # «работа»: отчёт исполнителя — report.json в корне архива (T-0019: «нет отчёта» скрывал причину)
+    with tarfile.open(tmp_path / "core" / "results" / f"{tid}-exec2.tar", "w") as tf:
+        data = '{"status": "не готово", "summary": "причина остановки"}'.encode()
+        ti = tarfile.TarInfo("report.json")
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+    m.rows.clear()
+    m.task_facts(tid)
+    rep = [r for r in m.rows if r[1] == "отчёт исполнителя" and r[2].endswith("exec2.tar")]
+    assert rep and "причина остановки" in rep[0][3], m.rows
 
 
 def free_port() -> int:
@@ -760,7 +785,7 @@ def test_verdict_blocking_only_and_exec_retries_after_one_denial():
     from core import prompts
     card = {"text": "задача: калькулятор"}
     v = prompts.verdict_prompt(card, {"goal": "x"}, "diff", None, "ok", 2)
-    assert prompts.VERDICT_RULE in v and "summary" in prompts.VERDICT_RULE
+    assert prompts.VERDICT_RULE in v and "wishes" in prompts.VERDICT_RULE   # пожелания — отдельным полем (12.12)
     e = prompts.exec_prompt("T-0001", 1, card, {"goal": "x"}, [], ["sandbox/"])
     assert "Claude Code отклонил одну команду" in e and prompts.VERDICT_RULE not in e
 
@@ -863,3 +888,77 @@ def test_work_prompts_do_not_require_strong_report():
                  prompts.verdict_prompt(card, code, "diff", None, "ok", 1)):
         assert prompts.REPORT_RULE in text and "Только для вида code" in text
     assert prompts.WORK_REPORT_RULE in prompts.KIND_RULE
+
+
+def test_role_render_recalculates_result_books_only(role, tmp_path):
+    """3.10.2: разбор пересчитывает формулы книг результата (LibreOffice без интерфейса, профиль на один
+    пересчёт, макросы выключены) и отдаёт их ядру; входные файлы не трогает; без LibreOffice — причина."""
+    fake = tmp_path / "soffice"
+    fake.write_text("#!/usr/bin/env python3\n"
+                    "import sys, pathlib, shutil\n"
+                    "a = sys.argv[1:]\n"
+                    "prof = [x for x in a if x.startswith('-env:UserInstallation=file://')][0].split('file://', 1)[1]\n"
+                    "xcu = (pathlib.Path(prof) / 'user' / 'registrymodifications.xcu').read_text()\n"
+                    "assert 'OOXMLRecalcMode' in xcu and 'DisableMacrosExecution' in xcu\n"
+                    "out = pathlib.Path(a[a.index('--outdir') + 1]); out.mkdir(parents=True, exist_ok=True)\n"
+                    "src = pathlib.Path(a[-1]); assert src.name == 'book.xlsx'\n"
+                    "(out / 'book.xlsx').write_bytes(src.read_bytes() + b'-recalc')\n")
+    fake.chmod(0o755)
+    files = {"input.tar": tar_of({"output/итог.xlsx": "PK-book", "input/прайс.xlsx": "PK-owner",
+                                  "output/x.md": "# x\n"})}
+    res, tar = role("exec1", {"job_id": "T-0001-render1", "kind": "render", "task_id": "T-0001", "gen": 1,
+                              "timeout": 60}, files,
+                    extra_env={"STRONG_OFFICE_PYTHON": sys.executable, "STRONG_SOFFICE": str(fake)})
+    assert res["ok"] and json.loads(res["result"])["recalc"] == {"итог.xlsx": "ok"}
+    with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
+        names = {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
+    assert names["output/итог.xlsx"] == b"PK-book-recalc" and not any(n.startswith("input/") for n in names)
+    res, tar = role("exec1", {"job_id": "T-0001-render2", "kind": "render", "task_id": "T-0001", "gen": 2,
+                              "timeout": 60}, files,
+                    extra_env={"STRONG_OFFICE_PYTHON": sys.executable, "STRONG_SOFFICE": str(tmp_path / "нет")})
+    assert res["ok"] and json.loads(res["result"])["recalc"] == {"итог.xlsx": "LibreOffice не установлен"}
+    assert tar is None
+
+
+def test_role_accepts_project_jobs_for_both_architects(role):
+    """Живая проверка P-001: роль отклоняла задание с номером проекта (принимала только T-NNNN) —
+    «архитектор GPT не дал ответ». Совет проекта и проверка этапа идут с номером P-NNN."""
+    res, _ = role("arch-gpt", {"job_id": "P-001-project_plan1-gpt-1", "kind": "codex", "task_id": "P-001",
+                               "schema": schemas.PROJECT_PLAN, "timeout": 60}, {"prompt.txt": "план".encode()})
+    assert res["ok"] and json.loads(res["result"]) == {"ok": True}
+    res, _ = role("arch-claude", {"job_id": "P-001-project_review1-claude-1", "kind": "claude-arch",
+                                  "task_id": "P-001", "model": "opus", "schema": schemas.REVIEW, "timeout": 60},
+                  {"prompt.txt": "проверь".encode()})
+    assert res["ok"]
+    with pytest.raises(AssertionError):                        # чужой формат номера — по-прежнему отказ
+        role("arch-gpt", {"job_id": "X-1-gpt", "kind": "codex", "task_id": "X-1", "schema": schemas.REVIEW},
+             {"prompt.txt": b"x"})
+
+
+def test_all_schemas_pass_codex_strict_mode():
+    """Схемы ответов (и проекта) — по правилам строгого режима Codex: у каждого объекта все свойства в
+    required и additionalProperties: false; только ключи, уже проверенные вживую на планах и вердиктах."""
+    from strict_schema import strict_problems
+    for name, sch in schemas.SCHEMAS.items():
+        assert strict_problems(sch) == [], name
+    assert strict_problems({"type": "object", "properties": {"a": {"type": "string"}}, "required": []})
+    assert strict_problems({"type": "object", "properties": {"a": {"type": "string", "minLength": 1}},
+                            "required": ["a"], "additionalProperties": False})
+
+
+def test_stage_merge_repeated_after_restart_gives_same_result(push_world):
+    """Ядро перезапустили посреди шага вливания (после push, до записи результата): повтор шага — тот же итог,
+    без второго слияния и без ложного «ветку сдвинули». Чужой сдвиг ветки — по-прежнему «moved»."""
+    g = push_world.gitops
+    task_sha = push_world.run("T-0010", ["ok"])
+    base = g.rev("origin/main")
+    head = g.stage_create("stage/p-002-1", base)
+    res, merged = g.stage_merge("stage/p-002-1", head, task_sha, "P-002 задача 1.1 (T-0010)", 1796500000)
+    assert res == "ok" and g.remote_sha("stage/p-002-1") == merged
+    # повтор того же шага: в базе ядра прежняя вершина
+    assert g.stage_merge("stage/p-002-1", head, task_sha, "P-002 задача 1.1 (T-0010)", 1796500000) == ("ok", merged)
+    # повтор после записи вершины, до отметки «принята»: задача уже в ветке — второго слияния нет
+    assert g.stage_merge("stage/p-002-1", merged, task_sha, "P-002 задача 1.1 (T-0010)", 1796500001) == ("ok", merged)
+    assert g.remote_sha("stage/p-002-1") == merged
+    other = push_world.run("T-0011", ["ok"])
+    assert g.stage_merge("stage/p-002-1", head, other, "P-002 задача 1.2 (T-0011)", 1796500002) == ("moved", merged)
