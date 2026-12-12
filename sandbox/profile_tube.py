@@ -24,4 +24,13 @@ def profile_tube_mass(width_mm, height_mm, wall_mm, length_mm, density_kg_m3=785
     # Эквивалент W×H − (W−2t)×(H−2t), без вычитания близких величин
     # Слагаемые умножаются на t по отдельности, чтобы сумма не переполнялась
     area_mm2 = 2 * (wall_mm * (width_mm - wall_mm) + wall_mm * (height_mm - wall_mm))
-    return area_mm2 * length_mm * density_kg_m3 * 1e-9
+    # Множители применяются по очереди так, чтобы промежуточное значение
+    # не уходило за пределы float, если итог представим
+    result = area_mm2
+    factors = [length_mm, density_kg_m3, 1e-9]
+    while factors:
+        big = abs(result) > 1.0
+        pick = next((f for f in factors if (f < 1.0) == big), factors[0])
+        factors.remove(pick)
+        result *= pick
+    return result

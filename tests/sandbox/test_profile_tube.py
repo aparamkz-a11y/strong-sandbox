@@ -41,6 +41,12 @@ def test_no_overflow_in_intermediate_sum():
     assert result == pytest.approx(4 * 1000 * 7850.0 * 1e-9, rel=1e-6)
 
 
+def test_no_overflow_in_final_product():
+    result = profile_tube_mass(1e150, 1e150, 1e149, 1e9, 1)
+    assert math.isfinite(result)
+    assert result == pytest.approx(3.6e299, rel=1e-9)
+
+
 BAD = [0, -1, math.nan, math.inf, -math.inf, "5", True, False]
 
 
