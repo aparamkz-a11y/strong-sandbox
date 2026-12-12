@@ -810,3 +810,56 @@ def test_watchdog_reports_orphan_project_and_stops_orphan_tasks(tmp_path, monkey
     st.set(f"project_wf:{pid}", f"project-{pid}.2")
     wf[f"project-{pid}.2"] = ("PENDING", recovery.APP_VERSION)
     assert recovery.watchdog(st, FINAL) == {"lines": [], "projects": [], "tasks": []}
+
+
+@pytest.mark.parametrize("p001_flow", ["ERROR", None])
+def test_listed_project_closed_whatever_its_process_and_watchdog_silent(tmp_path, monkeypatch, p001_flow):
+    """P-001 «совет», процесс ERROR или его нет, перенос уже был (отметка стоит): закрывается по номеру — один
+    раз, с записью в журнал и память; сторож о нём молчит. Другой проект в работе без процесса — не закрывается,
+    сторож сообщает, как раньше."""
+    from types import SimpleNamespace
+    from core import recovery
+    from core.store import FINAL, Store
+    st = Store(tmp_path / "c.sqlite")
+    p1 = st.project_create("черновик", "цель", "o/r", "public", "t")
+    p2 = st.project_create("справочник", "цель", "o/r", "public", "t")
+    assert (p1, p2) == ("P-001", "P-002")
+    st.project_update(p1, status="совет")
+    st.project_update(p2, status="идёт")
+    st.set(recovery.MIGRATION_KEY, "1")
+    wf = {"project-P-002": ("ERROR", recovery.APP_VERSION)}
+    if p001_flow:
+        wf["project-P-001"] = (p001_flow, "e736")
+    monkeypatch.setattr(recovery, "_status", lambda w: SimpleNamespace(status=wf[w][0], app_version=wf[w][1])
+                        if w in wf else None)
+    cancelled, mem = [], []
+    monkeypatch.setattr(recovery.DBOS, "cancel_workflow", lambda w: cancelled.append(w))
+    remember = lambda s, pid, topic, text, source: mem.append((pid, topic, text))  # noqa: E731
+    assert recovery.migrate(st, remember) == []                       # перенос уже был — P-001 он не видит
+    assert recovery.close_listed(st, remember) == ["P-001: закрыт"]
+    assert st.project(p1)["status"] == "отменён" and st.project(p2)["status"] == "идёт"
+    assert cancelled == []                                           # завершённый/отсутствующий процесс не трогаем
+    assert mem and mem[0][:2] == ("P-001", "закрытие проекта") and "P-NNN" in mem[0][2]
+    assert any(x["phase"] == "проект закрыт при переносе процессов" for x in st.task_log(p1))
+    st.project_update(p1, status="совет")                             # разовое: второй запуск не закрывает
+    assert recovery.close_listed(st, remember) == []
+    st.project_update(p1, status="отменён")
+    w = recovery.watchdog(st, FINAL)
+    assert w["projects"] == ["P-002"] and all("P-001" not in x for x in w["lines"])
+    assert st.project(p2)["status"] == "идёт"
+
+
+def test_listed_project_with_waiting_process_is_cancelled(tmp_path, monkeypatch):
+    """P-001 с ждущим процессом (любой версии): процесс отменяется, проект закрыт."""
+    from types import SimpleNamespace
+    from core import recovery
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    pid = st.project_create("черновик", "цель", "o/r", "public", "t")
+    st.project_update(pid, status="ждёт утверждения")
+    monkeypatch.setattr(recovery, "_status", lambda w: SimpleNamespace(status="PENDING", app_version="e736")
+                        if w == "project-P-001" else None)
+    cancelled = []
+    monkeypatch.setattr(recovery.DBOS, "cancel_workflow", lambda w: cancelled.append(w))
+    assert recovery.close_listed(st) == ["P-001: закрыт"]
+    assert cancelled == ["project-P-001"] and st.project(pid)["status"] == "отменён"

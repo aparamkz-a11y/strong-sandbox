@@ -101,6 +101,33 @@ def migrate(store, remember=None) -> list[str]:
     return done
 
 
+CLOSED_KEY = "projects_closed:" + ",".join(sorted(CLOSE))
+
+
+def close_listed(store, remember=None) -> list[str]:
+    """Разовое закрытие проектов из CLOSE по номеру проекта — при любом состоянии процесса (ждёт, ERROR,
+    SUCCESS, CANCELLED, процесса нет), если проект ещё в работе. Своя отметка: перенос (MIGRATION_KEY) мог
+    пройти раньше. Остальные проекты с живым статусом и без процесса сторож только сообщает."""
+    if store.get(CLOSED_KEY):
+        return []
+    done = []
+    for pid, why in CLOSE.items():
+        p = store.project(pid)
+        if not p or p["status"] not in PROJECT_LIVE:
+            continue
+        wid = project_wf(store, pid)
+        s = _status(wid)
+        if s is not None and s.status not in ENDED:
+            DBOS.cancel_workflow(wid)                                  # ждущий процесс — не поднимать
+        store.project_update(pid, status="отменён")
+        store.log(pid, "проект закрыт при переносе процессов", reason=why)
+        if remember:
+            remember(store, pid, "закрытие проекта", why, "архитектор (перенос процессов 12.12)")
+        done.append(f"{pid}: закрыт")
+    store.set(CLOSED_KEY, "1")
+    return done
+
+
 def orphan(wid: str) -> bool:
     """Процесса нет, он отменён или ждёт под другой версией. Завершённый (SUCCESS/ERROR) — не сирота
     обновления: так сторож не путает процесс, закончившийся во время проверки."""

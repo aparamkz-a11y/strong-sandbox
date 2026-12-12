@@ -689,7 +689,7 @@ def handle_update(update_id: int) -> str:
 def startup_migrate() -> None:
     """Разовый перенос процессов проектов прежних версий (recovery.migrate). Повтор после сбоя безопасен."""
     try:
-        moved = recovery.migrate(store, projects.remember)
+        moved = recovery.close_listed(store, projects.remember) + recovery.migrate(store, projects.remember)
         if moved:
             event("dbos_migrated", items=moved)
     except Exception as e:
