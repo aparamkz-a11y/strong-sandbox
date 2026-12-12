@@ -1,0 +1,1 @@
+{"task_id": "T-0034", "status": "готово", "summary": "Добавлена функция sheet_mass с проверкой аргументов по диапазонам и тесты к ней, включая эталонные массы 47,1 и 16,2 кг.", "files": ["sandbox/sheet.py", "tests/sandbox/test_sheet.py", "strong-report/T-0034.json"], "tests": "python3 -m pytest -q tests/sandbox: 59 passed"}
