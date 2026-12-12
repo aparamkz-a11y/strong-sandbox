@@ -1,0 +1,1 @@
+{"task_id": "T-0028", "status": "готово", "summary": "Реализована функция расчёта теоретической массы прямоугольной и квадратной профильной трубы с проверкой аргументов и добавлены тесты на вымышленных данных.", "files": ["sandbox/profile_tube.py", "tests/sandbox/test_profile_tube.py", "strong-report/T-0028.json"], "tests": "54 passed in 0.09s"}
