@@ -64,8 +64,17 @@ def test_invalid_values(name, bad):
 def test_out_of_range(name):
     low, high = LIMITS[name]
     for bad in (low - 1e-6, high + 1e-6):
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError) as exc:
             call(**{name: bad})
+        msg = str(exc.value)
+        assert name in msg
+        assert str(low) in msg and str(high) in msg
+
+
+def test_thickness_greater_than_leg_both_in_range():
+    with pytest.raises(ValueError) as exc:
+        angle_mass(30, 35, 1000)
+    assert "thickness_mm" in str(exc.value)
 
 
 @pytest.mark.parametrize("name", NAMES)
