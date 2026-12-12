@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import subprocess
 import sys
@@ -318,11 +319,16 @@ def make_crm(world) -> None:
     git("add", "-A", cwd=w)
     git("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-qm", "now", cwd=w)
     git("push", "-q", str(bare), "main", cwd=w)
+    git("checkout", "-q", "-b", "work/integration", cwd=w)                # ветка, которую может назвать владелец
+    (w / "src" / "integration.js").write_text("export const next = 2;\n")
+    git("add", "-A", cwd=w)
+    git("-c", "user.name=t", "-c", "user.email=t@invalid", "commit", "-qm", "integration", cwd=w)
+    git("push", "-q", str(bare), "work/integration", cwd=w)
 
 
-def run_import(world, review=None, verdicts=("ПРИНЯТЬ",)):
+def run_import(world, review=None, verdicts=("ПРИНЯТЬ",), source="main"):
     st = world.st
-    r = raw(importer.step_import_start)("импорт CRM", 1)
+    r = raw(importer.step_import_start)(f"импорт CRM из {source}", 1)
     assert r["ok"], r
     iid = r["iid"]
     assert raw(importer.step_import_fetch)(iid)["ok"]
@@ -340,10 +346,13 @@ def tree_of(world, ref: str) -> dict:
         return {m.name: tf.extractfile(m).read() for m in tf.getmembers() if m.isfile()}
 
 
-def test_crm_copy_without_history_secrets_data_and_other_systems(world):
+def test_crm_copy_without_history_secrets_data_and_other_systems(world, monkeypatch):
     """3.5 / 5.9: копия — текущее состояние без истории; ключи, .env, .github, сертификаты, части других систем, данные — нет;
     находки (ИИН, e-mail) — по решению архитектора; ключи и карты — никогда, даже если архитектор «оставил»."""
+    from core import memory
+    monkeypatch.setattr(memory, "KNOW", world.tmp / "state" / "knowledge")
     make_crm(world)
+    live = _project(world)                                             # проект в этом хранилище уже идёт
     iid, st = run_import(world, review={
         "exclude": [], "notes": "служебный адрес компании — не данные клиента",
         "keep": ["src/contacts.js", "db/schema.sql", "src/token.js", "src/pay.js", ".env", "public/logo.png"]})
@@ -377,10 +386,27 @@ def test_crm_copy_without_history_secrets_data_and_other_systems(world):
     assert pr["repo"] == PRIV and pr["head"] == "import" and pr["base"] == "main"
     assert pr["token"] == "github_pat_" + "m" * 40                     # PR — ключом office
     assert "src/token.js" in pr["body"] and "ghp_" not in pr["body"]
+    # отчёт импорта (дополнение к 2а): источник с SHA, исключённое с причиной, находки сканера без значений
+    crm_main = git("--git-dir", str(world.gh / f"{CRM}.git"), "rev-parse", "main").strip()
+    body = pr["body"]
+    assert f"Источник: {CRM}, ветка main, коммит {crm_main}." in body
+    assert "- .env — файл настроек" in body and "- src/token.js — найдено: ключ или токен" in body
+    assert "- othersys-app/index.js — часть другой системы владельца" in body
+    assert "- src/client.js — ИИН: строки 1 — не перенесено" in body
+    assert "- src/contacts.js — e-mail: строки 1 — в копии (оставил архитектор)" in body
+    assert FAKE_IIN not in body and "4111" not in body and "support@" not in body
+    assert body == (world.tmp / "state" / "import" / f"{iid}.md").read_text()
+    assert crm_main in git("--git-dir", str(world.gh / f"{PRIV}.git"), "log", "-1", "--format=%B", "import")
+    rec = json.loads(st.get(f"import_record:{PRIV}"))
+    assert rec["source"] == "main" and rec["crm_sha"] == crm_main and rec["commit"] == res["sha"]
+    dec = st.card(live)["decisions"]                                   # в память идущего проекта
+    assert dec[-1]["topic"] == "копия CRM" and crm_main in dec[-1]["text"]
+    assert "## Копия CRM (этап 0)" in memory.render_project(st, live) and crm_main in memory.render_project(st, live)
     assert st.get(f"import_verified:{PRIV}") == res["sha"]
     assert raw(importer.step_import_push)(iid)["ok"]                   # повтор после сбоя — тот же итог
-    # этап 1 офис продаж — от проверенной копии (развилка 11)
+    # этап 1 офис продаж — от проверенной копии (развилка 11); новый проект видит источник в файле памяти
     pid = _project(world)
+    assert crm_main in memory.render_project(st, pid)
     assert raw(projects.step_stage_open)(pid, 1)["ok"]
     assert st.stage(pid, 1)["base_sha"] == res["sha"]
 
@@ -403,8 +429,40 @@ def test_crm_copy_verdict_exclusions_and_refusals(world, monkeypatch):
     iid, st = run_import(world)
     n = raw(importer.step_import_exclude)(iid, {"gpt": {"exclude": ["prisma/"]}, "claude": {"exclude": []}})
     assert n == 1 and not any(p.startswith("prisma/") for p in importer.candidates(importer.load(iid)))
-    assert raw(importer.step_import_start)("импорт CRM", 2)["reason"].startswith("Копия CRM уже делается")
+    assert raw(importer.step_import_start)("импорт CRM из main", 2)["reason"].startswith("Копия CRM уже делается")
     monkeypatch.delenv("GITHUB_TOKEN_CRM_RO")
     st.card_update(iid, status="ошибка")
-    r = raw(importer.step_import_start)("импорт CRM", 3)
+    r = raw(importer.step_import_start)("импорт CRM из main", 3)
     assert not r["ok"] and "github_token_crm_ro" in r["reason"] and "strong-secrets" in r["reason"]
+
+
+def test_crm_copy_source_is_named_by_owner_not_main_by_default(world):
+    """Дополнение к 2а: источник копии — ветка или коммит, который назвал владелец; без «из …» — подсказка,
+    сокращённый SHA — отказ; SHA источника — в данных импорта."""
+    make_crm(world)
+    st = world.st
+    start = raw(importer.step_import_start)
+    for text, part in (("импорт CRM", "Укажите, из какой ветки"), ("импорт CRM из abc1234", "полный SHA"),
+                       ("импорт CRM из ../x", "не похоже на имя ветки")):
+        r = start(text, 1)
+        assert not r["ok"] and part in r["reason"], (text, r)
+    assert st.get("import_seq") is None                                # отказ — номер не занят
+    m = importer.IMPORT_RE.match("импорт CRM в office из work/integration заново")
+    assert m.groups() == ("office", "work/integration", " заново")
+    head = git("--git-dir", str(world.gh / f"{CRM}.git"), "rev-parse", "work/integration").strip()
+    old = git("--git-dir", str(world.gh / f"{CRM}.git"), "rev-list", "--max-parents=0", "main").strip()
+    iid, _ = run_import(world, source="work/integration")
+    d = importer.load(iid)
+    assert d["source"] == "work/integration" and d["crm_sha"] == head and "src/integration.js" in d["entries"]
+    st.card_update(iid, status="ошибка")
+    r = start(f"импорт CRM из {old.upper()}", 2)                     # коммит, а не ветка
+    assert r["ok"] and r["source"] == old
+    assert raw(importer.step_import_fetch)(r["iid"])["ok"]
+    d = importer.load(r["iid"])
+    assert d["crm_sha"] == old and "src/old.js" in d["entries"] and "src/integration.js" not in d["entries"]
+    raw(importer.step_import_scan)(r["iid"])
+    assert "ключ или токен" in importer.load(r["iid"])["findings"]["src/old.js"]
+    st.card_update(r["iid"], status="ошибка")
+    r = start("импорт CRM из no-such-branch", 3)
+    f = raw(importer.step_import_fetch)(r["iid"])
+    assert not f["ok"] and "«no-such-branch»" in f["why"]

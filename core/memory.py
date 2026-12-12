@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import tarfile
 import time
@@ -138,6 +139,15 @@ def render_project(store, pid: str) -> str:
                      + (f" — PR: {s['pr_url']}" if s and s.get("pr_url") else ""))
         for t in store.ptasks(pid, stg["no"]):
             lines.append(f"  - {t['key']} {t['title']} — {t['status']}" + (f" ({t['task_id']})" if t["task_id"] else ""))
+    rec = store.get(f"import_record:{p['repo']}")
+    if rec:                                  # копия CRM в хранилище проекта (этап 0, PR (2)): источник и SHA
+        try:
+            r = json.loads(rec)
+            lines += ["", "## Копия CRM (этап 0)",
+                      f"{r['date']} · {r['iid']}: источник {r['crm']} {r['source']}, коммит {r['crm_sha']}; копия "
+                      f"{r['commit']} в ветке import — PR: {r['pr']}"]
+        except (ValueError, KeyError, TypeError):
+            pass
     lines += ["", "## Статус", f"{p['status']}, этап {p['stage_no']}", "", "## Решения"]
     for d in card.get("decisions") or []:
         head = f"{d['date']} · {d['topic']} · версия {d['version']} · источник: {d['source']}"

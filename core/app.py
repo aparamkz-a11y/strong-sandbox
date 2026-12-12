@@ -653,7 +653,7 @@ def handle_update(update_id: int) -> str:
             step_send(chat_id, r["reason"])
             return "import_refused"
         importer.start(r["iid"])
-        step_send(chat_id, f"{r['iid']}: делаю копию CRM в {r['target']} — текущее состояние без истории, без секретов, "
+        step_send(chat_id, f"{r['iid']}: делаю копию CRM ({r['source']}) в {r['target']} — без истории, без секретов, "
                            "данных клиентов и частей других систем. Архитекторы проверят копию до отправки; пришлю PR.")
         return "import"
     if kind == "chat" and S.LAUNCH and text:
@@ -696,10 +696,16 @@ def handle_update(update_id: int) -> str:
     return "fallback"
 
 
+def stop_closed_project(pid: str) -> None:
+    """Закрываемый проект: его задачи останавливаются, как по «стоп <проект>», и их процессы отменяются."""
+    cancel_task_flows(projects.stop_project_now(pid)["tasks"])
+
+
 def startup_migrate() -> None:
     """Разовый перенос процессов проектов прежних версий (recovery.migrate). Повтор после сбоя безопасен."""
     try:
-        moved = recovery.close_listed(store, projects.remember) + recovery.migrate(store, projects.remember)
+        moved = (recovery.close_listed(store, projects.remember, stop=stop_closed_project)
+                 + recovery.migrate(store, projects.remember))
         if moved:
             event("dbos_migrated", items=moved)
     except Exception as e:

@@ -29,7 +29,12 @@ from dbos import DBOS, SetWorkflowID
 
 from . import gitops, repos, settings as S
 
-IMPORT_RE = re.compile(r"^\s*/?импорт\s+crm(?:\s+(?:в\s+)?([A-Za-z0-9_.-]+))?(\s+заново)?\s*[.!]?\s*$", re.I)
+# «импорт CRM [в <хранилище>] из <ветка или полный SHA> [заново]». Источник указывает владелец: по умолчанию main
+# не берётся (дополнение к части 2а) — без «из …» ответ с подсказкой.
+IMPORT_RE = re.compile(r"^\s*/?импорт\s+crm(?:\s+в\s+([A-Za-z0-9_.-]+))?(?:\s+из\s+([^\s«»\"']{1,120}))?"
+                       r"(\s+заново)?\s*[.!]?\s*$", re.I)
+SOURCE_HINT = ("Укажите, из какой ветки или коммита CRM делать копию: «импорт CRM из <ветка>» (например, "
+               "«импорт CRM из main») или «импорт CRM из <полный SHA коммита, 40 знаков>».")
 REF = "refs/strong-import"
 MAX_FILE = 50 * 1024 * 1024            # больше — не копируется (GitHub не принимает файлы больше 100 МБ)
 MAX_SCAN = 5 * 1024 * 1024             # текст больше — не проверить целиком: по умолчанию не копируется
@@ -185,6 +190,23 @@ def save(iid: str, data: dict) -> None:
     tmp.replace(p)
 
 
+def parse_source(ref: str | None) -> tuple[str, str] | str:
+    """Источник копии: ("sha", 40 знаков) или ("branch", имя). Иначе — текст отказа."""
+    ref = (ref or "").strip().rstrip(".!")
+    if ref.startswith("refs/heads/"):
+        ref = ref[len("refs/heads/"):]
+    if not ref:
+        return SOURCE_HINT
+    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        return "sha", ref.lower()
+    if re.fullmatch(r"[0-9a-fA-F]{7,39}", ref) and not re.fullmatch(r"[0-9]+", ref):
+        return "Нужен полный SHA коммита (40 знаков), а не сокращённый. " + SOURCE_HINT
+    if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,119}", ref) and ".." not in ref and "//" not in ref
+            and not ref.endswith((".lock", "/", "."))):
+        return "branch", ref
+    return f"«{ref[:40]}» — не похоже на имя ветки или SHA. " + SOURCE_HINT
+
+
 def target(name: str | None = None) -> repos.Repo | None:
     """Хранилище копии: названное (из списка, закрытое) или единственное закрытое в списке."""
     private = repos.private_repos()
@@ -226,6 +248,9 @@ def step_import_start(text: str, update_id: int) -> dict:
         return {"ok": False, "reason": "Не задан список других систем, части которых нельзя копировать из CRM "
                                        "(STRONG_IMPORT_EXCLUDE). Без него копия не делается. Напишите Claude: "
                                        "«нужны шаги для ключей закрытого хранилища»."}
+    source = parse_source(m.group(2) if m else None)
+    if isinstance(source, str):
+        return {"ok": False, "reason": source}
     if not tgt:
         return {"ok": False, "reason": "Нет закрытого хранилища для копии CRM в настройке STRONG (STRONG_REPOS). "
                                        "Напишите Claude: «нужны шаги для закрытого хранилища»."}
@@ -237,18 +262,19 @@ def step_import_start(text: str, update_id: int) -> dict:
     if active and (st.card(active).get("status") in ("идёт",)):
         return {"ok": False, "reason": f"Копия CRM уже делается ({active}). Сообщу, когда будет готово."}
     done = verified_sha(st, tgt)
-    if done and not (m and m.group(2)):
+    if done and not (m and m.group(3)):
         pr = st.get(f"import_pr:{tgt.name}") or ""
         return {"ok": False, "reason": f"Копия CRM в {tgt.short} уже сделана и проверена: {pr}. Сделать заново — "
-                                       "«импорт CRM заново»."}
+                                       f"«импорт CRM из {source[1]} заново»."}
     n = int(st.get("import_seq") or 0) + 1
     iid = f"I-{n:03d}"
     st.set("import_seq", n)
     st.set("import_active", iid)
     st.set("import_target", tgt.name)
-    st.card_update(iid, status="идёт", target=tgt.name, crm=crm.name, update_id=update_id, created=int(time.time()))
-    st.log(iid, "копия CRM начата", target=tgt.name)
-    return {"ok": True, "iid": iid, "target": tgt.short}
+    st.card_update(iid, status="идёт", target=tgt.name, crm=crm.name, update_id=update_id, created=int(time.time()),
+                   source_kind=source[0], source=source[1])
+    st.log(iid, "копия CRM начата", target=tgt.name, source=source[1])
+    return {"ok": True, "iid": iid, "target": tgt.short, "source": source[1]}
 
 
 def start(iid: str) -> None:
@@ -259,27 +285,35 @@ def start(iid: str) -> None:
 # ================================================================ шаги
 @DBOS.step()
 def step_import_fetch(iid: str) -> dict:
-    """Текущее состояние CRM без истории (ключ «только чтение» — только для адреса CRM) и вершина main хранилища."""
+    """Состояние CRM на ветке или коммите, который указал владелец, без истории (ключ «только чтение» — только для
+    адреса CRM) и вершина main хранилища."""
     st = ctx().store
     card = st.card(iid)
     tgt, crm = repos.get(card["target"]), repos.crm()
     if not tgt or not crm or crm.name != card["crm"]:
         return {"ok": False, "why": "настройка хранилищ изменилась — начните заново «импорт CRM»"}
-    branch = str(gitops.github(crm).info().get("default_branch") or "")
-    if not branch or not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", branch):
+    src_kind, source = card.get("source_kind") or "", card.get("source") or ""
+    if parse_source(source) != (src_kind, source):
+        return {"ok": False, "why": "источник копии не указан — " + SOURCE_HINT}
+    if not gitops.github(crm).info().get("default_branch"):
         return {"ok": False, "why": "ключ CRM не открывает хранилище CRM (GitHub не ответил) — проверьте ключ"}
     try:
         gitops.fetch(tgt)
         main = gitops.rev("origin/main", tgt)
     except gitops.GitError:
         return {"ok": False, "why": f"в хранилище {tgt.short} нет ветки main — создайте его с файлом README"}
+    src = f"refs/heads/{source}" if src_kind == "branch" else source
     try:
-        _git(tgt, "fetch", "-q", "--no-tags", "--depth", "1", crm.remote,
-             f"+refs/heads/{branch}:{REF}/{iid}-crm", env=crm.git_env())
+        _git(tgt, "fetch", "-q", "--no-tags", "--depth", "1", crm.remote, f"+{src}:{REF}/{iid}-crm",
+             env=crm.git_env())
         crm_sha = _git(tgt, "rev-parse", "--verify", f"{REF}/{iid}-crm^{{commit}}").decode().strip()
     except gitops.GitError as e:
         ctx().event("import_fetch_error", iid=iid, error=str(e)[:300])
-        return {"ok": False, "why": "не удалось взять код CRM ключом «только чтение»"}
+        what = "ветки" if src_kind == "branch" else "коммита"
+        return {"ok": False, "why": f"не удалось взять код CRM из {what} «{source}» ключом «только чтение» — "
+                                    "проверьте имя ветки или SHA"}
+    if src_kind == "sha" and crm_sha != source:
+        return {"ok": False, "why": f"GitHub вернул другой коммит CRM, чем указан ({crm_sha[:12]}), — копия не сделана"}
     entries = {}
     raw = _git(tgt, "ls-tree", "-r", "-z", "--long", crm_sha).decode(errors="replace")
     for item in raw.split("\0"):
@@ -288,9 +322,10 @@ def step_import_fetch(iid: str) -> dict:
         meta, path = item.split("\t", 1)
         mode, kind, obj, size = meta.split()
         entries[path] = [mode, kind, obj, int(size) if size.isdigit() else 0]
-    save(iid, {"target": tgt.name, "crm": crm.name, "branch": branch, "crm_sha": crm_sha, "main_sha": main,
+    save(iid, {"target": tgt.name, "crm": crm.name, "source_kind": src_kind, "source": source, "crm_sha": crm_sha,
+               "main_sha": main,
                "when": int(time.time()), "entries": entries})
-    st.log(iid, "код CRM взят без истории", files=len(entries), crm_sha=crm_sha[:12], main=main[:12])
+    st.log(iid, "код CRM взят без истории", files=len(entries), source=source, crm_sha=crm_sha, main=main[:12])
     return {"ok": True, "files": len(entries)}
 
 
@@ -533,7 +568,8 @@ def step_import_push(iid: str) -> dict:
     paths = candidates(d)
     tree = _tree(r, d, paths, d["main_sha"], iid, text_only=False)
     env = dict(gitops.AUTHOR, GIT_AUTHOR_DATE=f"{d['when']} +0500", GIT_COMMITTER_DATE=f"{d['when']} +0500")
-    msg = (f"Копия CRM {d['crm'].split('/')[-1]}: текущее состояние без истории ({iid})\n\n"
+    msg = (f"Копия CRM {d['crm'].split('/')[-1]}: состояние без истории ({iid})\n\n"
+           f"Источник: {_source_line(d)}.\n"
            f"Файлов: {len(paths)}. Без .git, .github, файлов с секретами, данных и частей других систем.")
     commit = _git(r, "commit-tree", tree, "-p", d["main_sha"], "-m", msg, env=env).decode().strip()
     branch = gitops.IMPORT_BRANCH
@@ -547,19 +583,87 @@ def step_import_push(iid: str) -> dict:
         _git(r, "push", "-q", f"--force-with-lease=refs/heads/{branch}:", "origin", f"{commit}:refs/heads/{branch}",
              timeout=900)
     excluded = sorted(set(d["entries"]) - set(paths))
-    body = "\n".join([f"Копия CRM ({iid}): текущее состояние кода без истории изменений.", "",
-                      f"Файлов в копии: {len(paths)}. Не перенесено: {len(excluded)}.",
-                      "Проверено до отправки: ключи и токены, номера карт, пароли, ИИН, телефоны, e-mail, другие системы; "
-                      "оба архитектора приняли копию.", "", "Не перенесено (только имена):"]
-                     + [f"- {p}" for p in excluded[:400]]
-                     + (["- …"] if len(excluded) > 400 else [])
-                     + ["", "Вливает только владелец (STRONG MERGE)."])
-    pr = gitops.github(r).create_pr(branch, "main", f"Копия CRM без истории ({iid})", body)
+    report = report_text(d, paths, iid)
+    (_path(iid).with_suffix(".md")).write_text(report)                # полный отчёт — у ядра
+    pr = gitops.github(r).create_pr(branch, "main", f"Копия CRM без истории ({iid})", _cap(report))
     st.set(f"import_verified:{r.name}", commit)
     st.set(f"import_pr:{r.name}", pr)
+    record = {"iid": iid, "crm": d["crm"], "source": d.get("source"), "crm_sha": d["crm_sha"], "commit": commit,
+              "pr": pr, "files": len(paths), "excluded": len(excluded), "date": time.strftime("%Y-%m-%d")}
+    st.set(f"import_record:{r.name}", json.dumps(record, ensure_ascii=False))
+    _remember(st, r, record)
     st.card_update(iid, status="готов", sha=commit, pr=pr, files=len(paths), excluded=len(excluded))
     st.log(iid, "копия CRM отправлена", sha=commit[:12], pr=pr, files=len(paths), excluded=len(excluded))
     return {"ok": True, "pr": pr, "files": len(paths), "excluded": len(excluded), "sha": commit}
+
+
+def _source_line(d: dict) -> str:
+    what = "ветка" if d.get("source_kind") == "branch" else "коммит"
+    return f"{d['crm']}, {what} {d.get('source')}, коммит {d['crm_sha']}"
+
+
+def _reason(d: dict, path: str) -> str:
+    """Почему файл не перенесён (вид находки, без значений)."""
+    if path in d.get("hard", {}):
+        return d["hard"][path]
+    by = next((who for x, who in (d.get("exclude") or {}).items() if _covered(path, [x])), None)
+    if by:
+        return f"исключил {by}"
+    f = d.get("findings", {}).get(path) or {}
+    kinds = [c for c in f if c in HARD] or list(f)
+    parts = [d["soft"][path]] if path in d.get("soft", {}) else []
+    parts += [f"найдено: {', '.join(kinds)}"] if kinds else []
+    return "; ".join(parts) or "не перенесено"
+
+
+def _lines(nums: list[int]) -> str:
+    return ", ".join(map(str, nums[:12])) + (" …" if len(nums) > 12 else "")
+
+
+def report_text(d: dict, paths: list[str], iid: str) -> str:
+    """Отчёт импорта: источник (SHA), что не перенесено и почему, что нашёл сканер (вид и строки, без значений), что
+    оставил архитектор. Для проверки Claude-архитектором содержимого хранилища после импорта."""
+    keep = set(paths)
+    excluded = sorted(set(d["entries"]) - keep)
+    out = [f"Копия CRM ({iid}): состояние кода без истории изменений.", "",
+           f"Источник: {_source_line(d)}.", f"Основа ветки import: main хранилища, коммит {d['main_sha']}.", "",
+           f"Файлов в копии: {len(paths)}. Не перенесено: {len(excluded)}.",
+           "Проверено до отправки: ключи и токены, номера карт, пароли, ИИН, телефоны, e-mail, другие системы; "
+           "оба архитектора приняли копию.", "", "## Не перенесено (имя — причина)"]
+    out += [f"- {p} — {_reason(d, p)}" for p in excluded] or ["- ничего"]
+    out += ["", "## Найдено сканером (вид — номера строк; значения не записываются)"]
+    found = sorted(d.get("findings", {}).items())
+    for p, f in found:
+        state = "в копии (оставил архитектор)" if p in keep else "не перенесено"
+        out.append(f"- {p} — " + "; ".join(f"{c}: строки {_lines(n)}" for c, n in f.items()) + f" — {state}")
+    if not found:
+        out.append("- ничего")
+    kept = sorted(set(d.get("keep") or []) & keep)
+    out += ["", "## Оставлено архитектором после проверки"] + ([f"- {p}" for p in kept] or ["- ничего"])
+    if d.get("binary"):
+        out += ["", "## Двоичные файлы (содержимое не проверяется сканером)"]
+        out += [f"- {p} — {'в копии' if p in keep else 'не перенесено'}" for p in d["binary"]]
+    out += ["", "Вливает только владелец (STRONG MERGE)."]
+    return "\n".join(out) + "\n"
+
+
+def _cap(text: str, limit: int = 60_000) -> str:
+    """PR GitHub — до 65 536 знаков: длинный отчёт обрезается по строкам с пометкой (полный — у ядра)."""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit("\n", 1)[0]
+    return cut + "\n- … (отчёт обрезан по размеру PR; полный — у ядра, /var/lib/strong/core/import)\n"
+
+
+def _remember(st, r: repos.Repo, rec: dict) -> None:
+    """Источник копии — в память проектов этого хранилища (идущих); новые проекты видят его в файле памяти."""
+    from . import projects
+    text = (f"Копия CRM {rec['iid']}: источник {rec['crm']} {rec['source']} (коммит {rec['crm_sha']}); "
+            f"копия {rec['commit']} в ветке import, PR {rec['pr']}; файлов {rec['files']}, не перенесено "
+            f"{rec['excluded']}.")
+    for p in st.projects():
+        if p["repo"] == r.name and p["status"] not in ("отменён", "готов", "ошибка", "истекло"):
+            projects.remember(st, p["id"], "копия CRM", text, f"ядро (импорт {rec['iid']})")
 
 
 @DBOS.step()
@@ -586,6 +690,11 @@ def _summary(d: dict) -> str:
 @DBOS.step()
 def step_import_info(iid: str) -> str:
     return _summary(load(iid))
+
+
+@DBOS.step()
+def step_import_source(iid: str) -> str:
+    return _source_line(load(iid))
 
 
 STOPPED = "{iid}: копия CRM остановлена («СТОП»), в GitHub ничего не ушло. Начать заново — «импорт CRM»."
@@ -640,6 +749,7 @@ def import_flow(iid: str) -> str:
         return "blocked"
     step_import_end(iid, "готов", "\n".join([
         f"Копия CRM готова ✅ ({iid}): PR {p['pr']}",
+        f"Источник: {step_import_source(iid)}.",
         f"Перенесено файлов: {p['files']}. Не перенесено: {p['excluded']} — {step_import_info(iid)}.",
         "Оба архитектора проверили копию на ключи, пароли, личные данные и части других систем. Что не перенесено — "
         "списком в PR.",

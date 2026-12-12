@@ -128,9 +128,13 @@ def test_crm_copy_command_end_to_end(env):
     L.W.import_reviews = [{"exclude": [], "keep": ["src/contacts.js"], "notes": "служебный адрес компании"}]
     start_private(env)
     L.W.say(OWNER, "импорт CRM")
-    L.W.wait_sent("I-001: делаю копию CRM в office")
+    assert "Укажите, из какой ветки" in L.W.wait_sent("Укажите, из какой ветки")["text"]   # main — не по умолчанию
+    L.W.say(OWNER, "импорт CRM из main")
+    L.W.wait_sent("I-001: делаю копию CRM (main) в office")
     done = L.W.wait_sent("Копия CRM готова ✅", timeout=120)["text"]
     assert "I-001" in done and f"https://github.com/{PRIV}/pull/" in done
+    crm_main = L.git("--git-dir", str(crm), "rev-parse", "main").strip()
+    assert f"Источник: {CRM}, ветка main, коммит {crm_main}." in done
     files = L.git("--git-dir", str(closed), "ls-tree", "-r", "--name-only", "import").split()
     assert sorted(files) == ["README.md", "src/app.js", "src/contacts.js"]
     assert L.git("--git-dir", str(closed), "rev-list", "--count", "import").strip() == "2"     # main + копия
@@ -146,7 +150,7 @@ def test_crm_copy_command_end_to_end(env):
     log = json.dumps(env["rows"]("SELECT data FROM task_log WHERE task_id='I-001'"), ensure_ascii=False)
     assert "ghp_" not in log and "x" * 20 not in log
     n = len(L.W.sent)
-    L.W.say(OWNER, "импорт CRM")
+    L.W.say(OWNER, "импорт CRM из main")
     assert "уже сделана и проверена" in L.W.wait_sent("Копия CRM в office", after=n)["text"]
 
 
@@ -157,7 +161,7 @@ def test_crm_copy_refused_without_keys(env):
     env["start"](STRONG_REPOS=f"{PRIV}:private", STRONG_CRM_REPO=CRM, STRONG_GIT_REMOTE_TEMPLATE=f"{root}/{{repo}}.git",
                  STRONG_IMPORT_EXCLUDE="othersys")
     env["pair"]()
-    L.W.say(OWNER, "импорт CRM")
+    L.W.say(OWNER, "импорт CRM из main")
     msg = L.W.wait_sent("Не введены ключи")["text"]
     assert "github_token_crm_ro" in msg and "github_token_private" in msg and "strong-secrets" in msg
     assert not subprocess.run(["git", "--git-dir", str(root / f"{PRIV}.git"), "rev-parse", "--verify", "import"],

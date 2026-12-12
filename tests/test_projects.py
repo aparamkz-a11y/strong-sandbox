@@ -731,33 +731,37 @@ def test_old_council_tasks_keep_their_spent_round(tmp_path):
 # ======================================================================== процессы между обновлениями (recovery.py)
 def test_project_of_old_version_is_moved_and_continues_p001_closed(env):
     """После обновления (другая версия приложения) проект продолжает с того же места: форк на постоянную версию,
-    прежний процесс отменён; «стоп», «продолжить», wake идут в форк. P-001 (висит) — закрыт, не поднят."""
+    прежний процесс отменён; «стоп», «продолжить», wake идут в форк. P-001 и P-002 (висят; оба в списке закрытия
+    recovery.CLOSE) — закрыты, не подняты; переносится P-003."""
     import sqlite3
     core = env["start"](STRONG_APP_VERSION="old-test", STRONG_WATCHDOG_DELAY="1")
     env["pair"]()
-    L.W.project_plans = [dict(PPLAN, name="черновик"), PPLAN]
+    L.W.project_plans = [dict(PPLAN, name="черновик"), dict(PPLAN, name="набросок"), PPLAN]
     L.W.exec_fn = module_exec
     L.W.exec_delay = 1.5
     L.W.say(OWNER, "Проект: черновик каталога в песочнице.")
     L.W.wait_sent("P-001 · проект «черновик»", timeout=60)                   # не утверждён — висит
+    L.W.say(OWNER, "Проект: набросок каталога в песочнице.")
+    L.W.wait_sent("P-002 · проект «набросок»", timeout=60)                   # не утверждён — висит
     L.W.say(OWNER, "Проект: справочник металлопроката в песочнице. Этап 1 — модули, этап 2 — таблица.")
-    card = L.W.wait_sent("P-002 · проект «справочник»", timeout=60)
+    card = L.W.wait_sent("P-003 · проект «справочник»", timeout=60)
     L.W.press(OWNER, card["markup"]["inline_keyboard"][0][0]["callback_data"])
-    L.W.wait_sent("Проект P-002 утверждён")
+    L.W.wait_sent("Проект P-003 утверждён")
     core.kill()                                                             # обновление посреди работы
     core.wait()
     n = len(L.W.sent)
     env["start"](STRONG_WATCHDOG_DELAY="1")                                 # новая (постоянная) версия
     end = time.time() + 60
-    while time.time() < end and not env["rows"]("SELECT value FROM kv WHERE key='project_wf:P-002'"):
+    while time.time() < end and not env["rows"]("SELECT value FROM kv WHERE key='project_wf:P-003'"):
         time.sleep(0.2)
-    assert env["rows"]("SELECT value FROM kv WHERE key='project_wf:P-002'")[0][0] == "project-P-002.2"
+    assert env["rows"]("SELECT value FROM kv WHERE key='project_wf:P-003'")[0][0] == "project-P-003.2"
     assert env["rows"]("SELECT status FROM projects WHERE id='P-001'")[0][0] == "отменён"
+    assert env["rows"]("SELECT status FROM projects WHERE id='P-002'")[0][0] == "отменён"
     db = sqlite3.connect(env["state"] / "dbos.sqlite")
     st = dict(db.execute("SELECT workflow_uuid, status || ' ' || application_version FROM workflow_status "
                          "WHERE workflow_uuid LIKE 'project-%'").fetchall())
     assert st["project-P-001"].startswith("CANCELLED") and st["project-P-002"].startswith("CANCELLED")
-    assert st["project-P-002.2"].endswith("strong-core-1")
+    assert st["project-P-003.2"].endswith("strong-core-1")
     # доигрывается до запуска задач; «стоп» и «продолжить» — через отметку текущего процесса
     jobs = len(L.W.jobs)
     end = time.time() + 120
@@ -765,14 +769,14 @@ def test_project_of_old_version_is_moved_and_continues_p001_closed(env):
         time.sleep(0.2)
     assert any(j["job"]["kind"] == "claude-exec" for j in L.W.jobs[jobs:])
     L.W.say(OWNER, "стоп справочник")
-    L.W.wait_sent("Проект P-002 остановлен", after=n, timeout=30)
+    L.W.wait_sent("Проект P-003 остановлен", after=n, timeout=30)
     L.W.exec_delay = 0.3
     L.W.say(OWNER, "продолжить справочник")
     L.W.wait_sent("продолжает работу с того же места", after=n)
-    L.W.wait_sent("P-002 «справочник»: этап 1 «модули расчёта веса» готов ✅", after=n, timeout=300)
+    L.W.wait_sent("P-003 «справочник»: этап 1 «модули расчёта веса» готов ✅", after=n, timeout=300)
     texts = "\n".join(m["text"] for m in L.W.sent[n:])
     assert "процесс проекта не поднят" not in texts                         # сторож: сирот нет
-    assert "P-001" not in texts
+    assert "P-001" not in texts and "P-002" not in texts
     db.close()
 
 
@@ -816,37 +820,51 @@ def test_watchdog_reports_orphan_project_and_stops_orphan_tasks(tmp_path, monkey
 def test_listed_project_closed_whatever_its_process_and_watchdog_silent(tmp_path, monkeypatch, p001_flow):
     """P-001 «совет», процесс ERROR или его нет, перенос уже был (отметка стоит): закрывается по номеру — один
     раз, с записью в журнал и память; сторож о нём молчит. Другой проект в работе без процесса — не закрывается,
-    сторож сообщает, как раньше."""
+    сторож сообщает, как раньше. P-002 (часть 2а PR (2)): прежняя отметка закрытия (только P-001) не мешает —
+    P-002 с ждущим процессом закрывается, его задачи останавливаются (stop), уже закрытый P-001 не трогается."""
     from types import SimpleNamespace
     from core import recovery
     from core.store import FINAL, Store
     st = Store(tmp_path / "c.sqlite")
     p1 = st.project_create("черновик", "цель", "o/r", "public", "t")
-    p2 = st.project_create("справочник", "цель", "o/r", "public", "t")
-    assert (p1, p2) == ("P-001", "P-002")
+    p2 = st.project_create("испытание", "цель", "o/r", "public", "t")
+    p3 = st.project_create("справочник", "цель", "o/r", "public", "t")
+    assert (p1, p2, p3) == ("P-001", "P-002", "P-003")
     st.project_update(p1, status="совет")
-    st.project_update(p2, status="идёт")
+    st.project_update(p2, status="отменён")                           # сначала — как до части 2а
+    st.project_update(p3, status="идёт")
     st.set(recovery.MIGRATION_KEY, "1")
-    wf = {"project-P-002": ("ERROR", recovery.APP_VERSION)}
+    wf = {"project-P-003": ("ERROR", recovery.APP_VERSION)}
     if p001_flow:
         wf["project-P-001"] = (p001_flow, "e736")
     monkeypatch.setattr(recovery, "_status", lambda w: SimpleNamespace(status=wf[w][0], app_version=wf[w][1])
                         if w in wf else None)
-    cancelled, mem = [], []
+    cancelled, mem, stopped = [], [], []
     monkeypatch.setattr(recovery.DBOS, "cancel_workflow", lambda w: cancelled.append(w))
     remember = lambda s, pid, topic, text, source: mem.append((pid, topic, text))  # noqa: E731
     assert recovery.migrate(st, remember) == []                       # перенос уже был — P-001 он не видит
-    assert recovery.close_listed(st, remember) == ["P-001: закрыт"]
-    assert st.project(p1)["status"] == "отменён" and st.project(p2)["status"] == "идёт"
-    assert cancelled == []                                           # завершённый/отсутствующий процесс не трогаем
+    assert recovery.close_listed(st, remember, stop=stopped.append) == ["P-001: закрыт"]
+    assert st.project(p1)["status"] == "отменён" and st.project(p3)["status"] == "идёт"
+    assert cancelled == [] and stopped == ["P-001"]                  # завершённый/отсутствующий процесс не трогаем
     assert mem and mem[0][:2] == ("P-001", "закрытие проекта") and "P-NNN" in mem[0][2]
     assert any(x["phase"] == "проект закрыт при переносе процессов" for x in st.task_log(p1))
     st.project_update(p1, status="совет")                             # разовое: второй запуск не закрывает
     assert recovery.close_listed(st, remember) == []
     st.project_update(p1, status="отменён")
     w = recovery.watchdog(st, FINAL)
-    assert w["projects"] == ["P-002"] and all("P-001" not in x for x in w["lines"])
-    assert st.project(p2)["status"] == "идёт"
+    assert w["projects"] == ["P-003"] and all("P-001" not in x for x in w["lines"])
+    assert st.project(p3)["status"] == "идёт"
+    # P-002 в работе с ждущим процессом (форк после переноса); отметка прежнего закрытия — только P-001
+    st.set(recovery.CLOSED_KEY, "")                                   # новая отметка (P-001,P-002) ещё не стоит
+    st.set("projects_closed:P-001", "1")
+    st.project_update(p2, status="идёт")
+    st.set("project_wf:P-002", "project-P-002.2")
+    wf["project-P-002.2"] = ("PENDING", recovery.APP_VERSION)
+    mem.clear()
+    assert recovery.close_listed(st, remember, stop=stopped.append) == ["P-002: закрыт"]
+    assert cancelled == ["project-P-002.2"] and stopped[-1] == "P-002" and "P-001" not in stopped[1:]
+    assert st.project(p2)["status"] == "отменён" and st.project(p3)["status"] == "идёт"
+    assert mem[0][:2] == ("P-002", "закрытие проекта") and "испытание проектного режима" in mem[0][2]
 
 
 def test_listed_project_with_waiting_process_is_cancelled(tmp_path, monkeypatch):
@@ -968,3 +986,26 @@ def test_verdict_wishes_rules_in_prompts_schema_and_project_memory(tmp_path, mon
     mem.clear()
     deliver(tid, {w: dict(x, wishes=[]) for w, x in v.items()}, "success")
     assert mem == []                                               # пожеланий нет — память не трогаем
+
+
+
+def test_closed_project_tasks_stop_like_stop_command(tmp_path, monkeypatch):
+    """Часть 2а PR (2): закрытие проекта из списка при запуске ядра — как «стоп <проект>»: незавершённые задачи
+    проекта «остановлена» (stop_project_now), их процессы отменяются; задачи вне проекта не тронуты."""
+    from types import SimpleNamespace
+    from core import app, projects
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    pid = st.project_create("испытание", "цель", "o/r", "public", "t")
+    st.project_update(pid, status="идёт")
+    mine, other = st.create_task_limited("задача проекта", 50)[0], st.create_task_limited("чужая", 50)[0]
+    for t in (mine, other):
+        st.update_task(t, status="идёт")
+    st.card_update(mine, project=pid)
+    monkeypatch.setattr(projects, "ctx", lambda: SimpleNamespace(store=st, publish_flag=lambda: None,
+                                                                 event=lambda *a, **k: None))
+    cancelled = []
+    monkeypatch.setattr(app.DBOS, "cancel_workflow", lambda w: cancelled.append(w))
+    app.stop_closed_project(pid)
+    assert st.task(mine)["status"] == "остановлена" and st.task(other)["status"] == "идёт"
+    assert cancelled == [f"task-{mine}"]
