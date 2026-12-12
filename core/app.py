@@ -23,7 +23,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, gitops, launch, memory, projects, recovery, roles, settings as S
+from . import clients, flag, flagkeeper, gitops, importer, launch, memory, projects, recovery, repos, roles
+from . import settings as S
 from .store import FINAL, Store
 
 log = logging.getLogger("strong")
@@ -36,7 +37,7 @@ REPORT_KEYS = {"task_id", "status", "summary", "files", "tests"}
 # ---------------------------------------------------------------- секреты в журналах
 def secrets() -> list[str]:
     return [S.TELEGRAM_TOKEN, S.EXECUTOR_TOKEN, S.GITHUB_TOKEN, S.read_secret_file(S.CORE_KEY_FILE),
-            S.read_secret_file(S.HERMES_KEY_FILE)]
+            S.read_secret_file(S.HERMES_KEY_FILE)] + list(repos.tokens())
 
 
 class RedactFilter(logging.Filter):
@@ -646,6 +647,15 @@ def handle_update(update_id: int) -> str:
             return "project"
         step_send(chat_id, f"Задача {created['task_id']} принята. Сообщу о каждом шаге здесь.")
         return "task"
+    if kind == "chat" and S.LAUNCH and text and importer.IMPORT_RE.match(text):
+        r = importer.step_import_start(text, update_id)        # «импорт CRM» — этап 0 проекта (PR (2))
+        if not r["ok"]:
+            step_send(chat_id, r["reason"])
+            return "import_refused"
+        importer.start(r["iid"])
+        step_send(chat_id, f"{r['iid']}: делаю копию CRM в {r['target']} — текущее состояние без истории, без секретов, "
+                           "данных клиентов и частей других систем. Архитекторы проверят копию до отправки; пришлю PR.")
+        return "import"
     if kind == "chat" and S.LAUNCH and text:
         pc = step_project_command(text)
         if pc and pc[0] == "pstop":

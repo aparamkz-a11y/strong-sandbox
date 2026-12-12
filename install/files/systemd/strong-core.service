@@ -19,6 +19,9 @@ LoadCredential=github_token:/etc/strong/secrets/github_token
 LoadCredential=flag_private.pem:/etc/strong/secrets/flag_private.pem
 LoadCredential=core_api_key:/etc/strong/secrets/core_api_key
 LoadCredential=hermes_api_key:/etc/strong/secrets/hermes_api_key
+# PR (2): ключи хранилищ — ключ закрытого хранилища проекта и ключ CRM «только чтение» (до ввода — заглушки)
+LoadCredential=github_token_private:/etc/strong/secrets/github_token_private
+LoadCredential=github_token_crm_ro:/etc/strong/secrets/github_token_crm_ro
 ExecStart=/opt/strong/venv/bin/python -m core.app
 Restart=always
 RestartSec=5

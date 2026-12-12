@@ -28,6 +28,30 @@ ALLOWED_IPS = {"0.0.0.0", "127.0.0.1"}
 SHINGLE = 10
 
 
+# Номер банковской карты: 13–19 цифр (можно группами через пробел или дефис), первая — 2…6, проходит проверку
+# Луна. Проверяется всегда — и для закрытого хранилища (PR (2), развилка 5).
+CARD_RE = re.compile(r"(?<![\w.])[2-6]\d{3}(?:[ -]?\d){9,15}(?![\w.])")
+
+
+def _luhn(digits: str) -> bool:
+    total, alt = 0, False
+    for ch in reversed(digits):
+        d = int(ch)
+        if alt:
+            d = d * 2 - 9 if d * 2 > 9 else d * 2
+        total += d
+        alt = not alt
+    return total % 10 == 0
+
+
+def has_card(text: str) -> bool:
+    for m in CARD_RE.finditer(text):
+        digits = re.sub(r"\D", "", m.group(0))
+        if 13 <= len(digits) <= 19 and _luhn(digits):
+            return True
+    return False
+
+
 def _words(text: str) -> list[str]:
     return re.findall(r"[0-9a-zа-яё]+", text.lower().replace("ё", "е"))
 
@@ -51,6 +75,8 @@ def problems(text: str, owner_texts: list[str] = (), private_words: list[str] = 
                 continue
             found.append(name)
             break
+    if has_card(text):
+        found.append("номер карты")
     host = hostname if hostname is not None else socket.gethostname()
     if host and len(host) >= 4 and host.lower() != "localhost" and re.search(
             rf"(?<![\w.-]){re.escape(host.lower())}(?![\w-])", text.lower()):

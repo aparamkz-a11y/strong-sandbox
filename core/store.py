@@ -699,11 +699,24 @@ class Store:
     def leases(self) -> dict[str, str]:
         return {s: j for s, j in self._x("SELECT slot, job_id FROM leases").fetchall()}
 
-    def recent_tasks(self, n: int = 8) -> list[dict]:
-        """Последние задачи для карточки совета: номер, статус, ветка, кратко."""
+    def recent_tasks(self, n: int = 8, project: str | None = None) -> list[dict]:
+        """Последние задачи для карточки совета: номер, статус, ветка, кратко.
+        Знания других проектов не передаются (PR (2)): совету задачи проекта project — задачи чужих проектов
+        не показываются; совету обычной задачи (project=None) — задачи закрытых проектов не показываются."""
         out = []
-        for t in self.tasks(n):
+        vis: dict[str, str] = {}
+        for t in self.tasks(max(n * 5, 40)):
+            if len(out) >= n:
+                break
             card = self.card(t["id"])
+            q = card.get("project")
+            if q and project and q != project:
+                continue
+            if q and not project:
+                if q not in vis:
+                    vis[q] = (self.project(q) or {}).get("visibility", "private")
+                if vis[q] != "public":
+                    continue
             item = {"id": t["id"], "status": t["status"], "branch": card.get("branch"),
                     "summary": card.get("result_summary") or "", "accepted": bool(card.get("accepted"))}
             if card.get("kind") == "work":     # «работа»: ветки нет, есть файлы результата
