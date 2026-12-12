@@ -1,6 +1,7 @@
 """Теоретическая масса листа."""
 
 import math
+from fractions import Fraction
 
 
 def _check(name, value):
@@ -18,4 +19,11 @@ def sheet_mass(length_mm, width_mm, thickness_mm, density_kg_m3=7850.0):
     _check("width_mm", width_mm)
     _check("thickness_mm", thickness_mm)
     _check("density_kg_m3", density_kg_m3)
-    return length_mm * width_mm * thickness_mm * density_kg_m3 * 1e-9
+    # Точная дробная арифметика: большие int не приводятся к float заранее.
+    product = (
+        Fraction(length_mm)
+        * Fraction(width_mm)
+        * Fraction(thickness_mm)
+        * Fraction(density_kg_m3)
+    )
+    return float(product / 10**9)

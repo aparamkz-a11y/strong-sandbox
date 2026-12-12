@@ -22,6 +22,10 @@ def test_custom_density():
     assert sheet_mass(2000, 1000, 3, 2700) == pytest.approx(16.2)
 
 
+def test_huge_int_without_overflow():
+    assert sheet_mass(10**309, 1, 1, 1e-308) == pytest.approx(1e-8)
+
+
 @pytest.mark.parametrize("name", list(VALID))
 @pytest.mark.parametrize(
     "bad",
