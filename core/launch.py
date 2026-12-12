@@ -429,24 +429,27 @@ def step_role_start(task_id: str, job_id: str, slots: list, spec: dict) -> dict:
         if out is not None or r.state(slot) in ("active", "activating", "deactivating", "reloading"):
             return {"status": "started", "slot": slot}
     else:
-        if spec["role"] in ("gpt", "claude"):
-            card = st.card(task_id)
-            pid = task_id if task_id.startswith("P-") else card.get("project")
-            if pid and not st.take(f"p:{pid}:arch", S.PROJECT_MAX_ARCH_PER_DAY):
-                return {"status": "budget", "why": f"суточный потолок обращений к архитекторам проекта {pid} "
-                                                  f"({S.PROJECT_MAX_ARCH_PER_DAY})"}
-            if task_id.startswith("P-"):
-                pass                                # проект: потолок на задачу не применяется, есть потолок проекта
-            elif card.get("arch_calls", 0) >= S.MAX_ARCH_CALLS_PER_TASK:
-                return {"status": "budget", "why": f"потолок обращений к архитекторам на задачу "
-                                                  f"({S.MAX_ARCH_CALLS_PER_TASK})"}
-            if not st.take("arch_calls", S.MAX_ARCH_CALLS_PER_DAY):
-                return {"status": "budget", "why": f"суточный потолок обращений к архитекторам "
-                                                  f"({S.MAX_ARCH_CALLS_PER_DAY})"}
-            st.card_update(task_id, arch_calls=card.get("arch_calls", 0) + 1)
+        # сначала слот, потом списание: ожидание занятого слота («busy», повтор каждые ROLE_POLL_SEC*2) не
+        # списывает обращений; потолок исчерпан — слот освобождается
         slot = st.lease(list(slots), job_id)
         if not slot:
             return {"status": "busy"}
+        if spec["role"] in ("gpt", "claude"):
+            card = st.card(task_id)
+            pid = task_id if task_id.startswith("P-") else card.get("project")
+            why = None
+            if pid and not st.take(f"p:{pid}:arch", S.PROJECT_MAX_ARCH_PER_DAY):
+                why = f"суточный потолок обращений к архитекторам проекта {pid} ({S.PROJECT_MAX_ARCH_PER_DAY})"
+            elif task_id.startswith("P-"):
+                pass                                # проект: потолок на задачу не применяется, есть потолок проекта
+            elif card.get("arch_calls", 0) >= S.MAX_ARCH_CALLS_PER_TASK:
+                why = f"потолок обращений к архитекторам на задачу ({S.MAX_ARCH_CALLS_PER_TASK})"
+            if not why and not st.take("arch_calls", S.MAX_ARCH_CALLS_PER_DAY):
+                why = f"суточный потолок обращений к архитекторам ({S.MAX_ARCH_CALLS_PER_DAY})"
+            if why:
+                st.release(job_id)
+                return {"status": "budget", "why": why}
+            st.card_update(task_id, arch_calls=card.get("arch_calls", 0) + 1)
     try:
         job, files = build_job(task_id, job_id, spec)
         if r.state(slot) in ("active", "activating"):

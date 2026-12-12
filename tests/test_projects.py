@@ -863,3 +863,70 @@ def test_listed_project_with_waiting_process_is_cancelled(tmp_path, monkeypatch)
     monkeypatch.setattr(recovery.DBOS, "cancel_workflow", lambda w: cancelled.append(w))
     assert recovery.close_listed(st) == ["P-001: закрыт"]
     assert cancelled == ["project-P-001"] and st.project(pid)["status"] == "отменён"
+
+
+def test_waiting_for_busy_arch_slot_charges_nothing(tmp_path, monkeypatch):
+    """Ожидание занятого слота архитектора («busy») не списывает обращений: у каждой задачи arch_calls = числу
+    реальных запусков; счётчик проекта и суточный — так же. Повтор шага после сбоя ядра (слот уже у своей
+    работы) — без второго списания. Потолок исчерпан — слот освобождается."""
+    from types import SimpleNamespace
+    from core import launch, settings as S
+    from core.store import Store
+    st = Store(tmp_path / "c.sqlite")
+    monkeypatch.setattr(launch, "ctx", SimpleNamespace(store=st, tg=None, owner_chat=lambda: None,
+                                                       is_stopped=lambda: False, event=lambda *a, **k: None))
+    running = {}
+
+    class Runner:
+        def output(self, slot, job):
+            return None, None
+
+        def state(self, slot):
+            return "active" if slot in running else "inactive"
+
+        def start(self, slot, job, files):
+            running[slot] = job
+
+        def stop(self, slots):
+            for s in slots:
+                running.pop(s, None)
+    monkeypatch.setattr(launch.roles, "runner", lambda: Runner())
+    monkeypatch.setattr(launch, "build_job", lambda task_id, job_id, spec: ({}, {}))
+    start = getattr(launch.step_role_start, "__wrapped__", launch.step_role_start)
+    pid = st.project_create("справочник", "цель", "o/r", "public", "t")
+    tids = []
+    for i in range(3):
+        tid, _ = st.create_task_limited(f"задача {i}", 50)
+        st.card_update(tid, project=pid)
+        tids.append(tid)
+    spec, slots = {"role": "gpt", "purpose": "plan"}, ["arch-gpt"]
+    real = {t: 0 for t in tids}
+    for rnd in range(3):                                 # по очереди: одна работает, две ждут слот
+        for t in tids:
+            res = start(t, f"{t}-plan{rnd}", slots, spec)
+            if res["status"] == "started":
+                real[t] += 1
+            else:
+                assert res["status"] == "busy"
+        for _ in range(10):                              # ожидания каждые ROLE_POLL_SEC*2
+            for t in tids:
+                if not any(j.startswith(t) for j in st.leases().values()):
+                    assert start(t, f"{t}-plan{rnd}", slots, spec)["status"] == "busy"
+        holder = next(iter(st.leases().values()))
+        assert start(holder.split("-plan")[0], holder, slots, spec)["status"] == "started"   # повтор после сбоя
+        st.release(holder)
+        running.clear()
+        owner = holder.split("-plan")[0]
+        for t in tids:                                   # освободившийся слот берёт следующая
+            if t != owner and start(t, f"{t}-plan{rnd}", slots, spec)["status"] == "started":
+                real[t] += 1
+                st.release(f"{t}-plan{rnd}")
+                running.clear()
+    for t in tids:
+        assert st.card(t).get("arch_calls", 0) == real[t]
+    assert st.used(f"p:{pid}:arch") == sum(real.values()) == st.used("arch_calls")
+    # потолок на задачу исчерпан — «budget», слот свободен
+    solo, _ = st.create_task_limited("одиночная", 50)
+    st.card_update(solo, arch_calls=S.MAX_ARCH_CALLS_PER_TASK)
+    assert start(solo, f"{solo}-plan1", slots, spec)["status"] == "budget"
+    assert st.leases() == {}
