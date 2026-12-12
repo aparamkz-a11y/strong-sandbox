@@ -1,0 +1,1 @@
+{"task_id": "T-0027", "status": "готово", "summary": "Добавлена функция sheet_mass с проверкой аргументов и тесты на контрольные массы и недопустимые значения.", "files": ["sandbox/sheet.py", "tests/sandbox/test_sheet.py", "strong-report/T-0027.json"], "tests": "python3 -m pytest -q tests/sandbox: 31 passed"}
