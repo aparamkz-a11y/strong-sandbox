@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 from dbos import DBOS, SetWorkflowID
 
-from . import gitops, privacy, prompts, roles, schemas, settings as S
+from . import gitops, privacy, projects, prompts, roles, schemas, settings as S
 
 log = logging.getLogger("strong.launch")
 ROLE_POLL_SEC = max(1, int(__import__("os").environ.get("STRONG_ROLE_POLL_SEC", "3")))
@@ -69,8 +69,14 @@ def step_fail(task_id: str, status: str, text: str) -> None:
     if (ctx.store.task(task_id) or {}).get("status") not in ctx_final():
         phase(task_id, status, reason=text[:300])
     chat = ctx.owner_chat()
-    if chat:
+    if chat and not quiet(task_id):
         ctx.tg.send(chat, text)
+
+
+def quiet(task_id: str) -> bool:
+    """Задача проекта: владельцу о ней не пишут — итог разбирает планировщик проекта (вливание, переделка,
+    блокер); владельцу — только готовый этап, блокер, деньги и доступы, противоречия и сводка."""
+    return bool(ctx.store.card(task_id).get("project"))
 
 
 # ================================================================ запуск ролей (повторяемые шаги)
@@ -93,6 +99,18 @@ def _snapshot(sha: str, limit: int = 40_000) -> str:
 
 def _owner_texts(task_id: str) -> list[str]:
     card = ctx.store.card(task_id)
+    if card.get("project"):
+        # задача проекта: её текст написан из карточки проекта (поручение, план, задача архитекторов);
+        # у утверждённого открытого проекта он не закрытый — проверка: projects.closed_owner_texts
+        from . import projects
+        closed = projects.closed_owner_texts(ctx.store, card["project"])
+        recent = list(card.get("owner_texts", []))
+        if closed:                                        # закрытый проект — и текст задачи закрыт
+            return closed + [card.get("text", "")] + recent
+        # утверждённый открытый проект: среди недавних сообщений владельца само поручение «Проект: …» —
+        # тоже текст карточки проекта; остальные сообщения владельца остаются закрытыми
+        order = (ctx.store.card(card["project"]).get("text") or "").strip()
+        return [t for t in recent if not (order and order in t)]
     return [card.get("text", "")] + list(card.get("owner_texts", []))
 
 
@@ -126,6 +144,15 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
+    elif role in ("gpt", "claude") and purpose in projects.ARCH_PURPOSES:
+        gitops.fetch()
+        text, kind, snap_sha = projects.arch_prompt(task_id, purpose, spec)
+        job.update(kind="codex" if role == "gpt" else "claude-arch", schema=schemas.SCHEMAS[kind],
+                   model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
+                   timeout=S.ARCH_TIMEOUT_SEC)
+        files["prompt.txt"] = text.encode()
+        if snap_sha:
+            files["snapshot.tar"] = gitops.archive(snap_sha)
     elif role in ("gpt", "claude"):
         gitops.fetch()
         snap_sha = _snapshot_base(task_id, card, spec)
@@ -259,6 +286,9 @@ def step_collect_work(task_id: str, gen: int, job_id: str) -> dict:
                        + f". Разрешены {', '.join(S.WORK_RESULT_EXT)}")
     if not taken:
         remarks.append("в output/ нет файлов результата")
+        said = _report_words(tree.files.get("report.json"))
+        if said:          # T-0019: исполнитель остановился, а причина была только в его отчёте
+            remarks.append(f"исполнитель написал в report.json: {said}")
     if len(taken) > S.WORK_MAX_RESULTS:
         remarks.append(f"слишком много файлов результата: {len(taken)}, можно не больше {S.WORK_MAX_RESULTS}")
     report = None
@@ -283,6 +313,19 @@ def step_collect_work(task_id: str, gen: int, job_id: str) -> dict:
     return {"kind": "ok", "files": names}
 
 
+def _report_words(item) -> str:
+    """Статус и итог из report.json исполнителя, если отчёт есть (даже не по форме) — для замечания доработки."""
+    if not item:
+        return ""
+    try:
+        r = json.loads(item[0].decode(errors="replace"))
+    except ValueError:
+        return ""
+    if not isinstance(r, dict):
+        return ""
+    return " — ".join(str(r.get(k))[:300] for k in ("status", "summary") if r.get(k))
+
+
 def render_work(task_id: str, gen: int) -> dict:
     """Текстовый вид файлов для архитекторов — отдельная работа в слоте исполнителя без модели и сети."""
     res = run_role(task_id, f"{task_id}-render{gen}", roles.EXEC_SLOTS, {"role": "render", "purpose": "render",
@@ -290,10 +333,39 @@ def render_work(task_id: str, gen: int) -> dict:
     if res["status"] != "ok":
         return {"status": res["status"], "why": res.get("why", "")}
     try:
-        files = json.loads(res["out"].get("result") or "{}").get("files") or []
+        data = json.loads(res["out"].get("result") or "{}")
     except ValueError:
-        files = []
-    return {"status": "ok", "files": files if isinstance(files, list) else []}
+        data = {}
+    files = data.get("files") if isinstance(data.get("files"), list) else []
+    recalc = data.get("recalc") if isinstance(data.get("recalc"), dict) else {}
+    if recalc and ctx.store.flow_v2(task_id):
+        step_take_recalc(task_id, f"{task_id}-render{gen}", recalc)
+    return {"status": "ok", "files": files}
+
+
+@DBOS.step()
+def step_take_recalc(task_id: str, job_id: str, recalc: dict) -> None:
+    """Книги Excel с пересчитанными формулами заменяют книги результата в закрытой папке ядра — владельцу
+    уходят файлы со значениями. Пересчёт не удался — книга остаётся как есть, владельцу об этом пишется."""
+    from pathlib import Path
+    st = ctx.store
+    card = st.card(task_id)
+    names = set(card.get("work_files") or [])
+    done, failed = [], {}
+    result_path = roles.results_dir() / f"{job_id}.tar"
+    tree = gitops.read_tar(result_path.read_bytes(), max_file=S.WORK_MAX_FILE, max_total=S.WORK_MAX_TOTAL) \
+        if result_path.exists() else None
+    for name, status in recalc.items():
+        if name not in names or not name.lower().endswith(".xlsx"):
+            continue
+        item = tree.files.get(f"output/{name}") if tree else None
+        if status == "ok" and item and item[0][:2] == b"PK":
+            roles._write(Path(card["work_dir"]) / name, item[0], 0o600)
+            done.append(name)
+        else:
+            failed[name] = str(status)[:200] if status != "ok" else "пересчитанная книга не получена"
+    st.card_update(task_id, recalc_failed=failed)
+    st.log(task_id, "пересчёт формул", done=done, failed=failed)
 
 
 @DBOS.step()
@@ -314,7 +386,10 @@ def step_deliver_work(task_id: str, verdicts: dict) -> None:
         f"Проверка: GPT — {verdicts['gpt']['verdict']}; Claude — {verdicts['claude']['verdict']}",
         f"GPT: {verdicts['gpt'].get('summary', '')[:200]}",
         f"Claude: {verdicts['claude'].get('summary', '')[:200]}",
+        *wishes_line(verdicts),
         "Файлы: " + ", ".join(names) + " — ниже. В GitHub ничего не отправлялось.",
+        *([f"Формулы не пересчитаны в: {', '.join(sorted(card['recalc_failed']))} — файл отдан как есть, "
+           "значения посчитает Excel при открытии."] if card.get("recalc_failed") else []),
         usage_text(task_id)]))
     for name in names:
         p = Path(card["work_dir"]) / name
@@ -355,18 +430,27 @@ def step_role_start(task_id: str, job_id: str, slots: list, spec: dict) -> dict:
         if out is not None or r.state(slot) in ("active", "activating", "deactivating", "reloading"):
             return {"status": "started", "slot": slot}
     else:
-        if spec["role"] in ("gpt", "claude"):
-            card = st.card(task_id)
-            if card.get("arch_calls", 0) >= S.MAX_ARCH_CALLS_PER_TASK:
-                return {"status": "budget", "why": f"потолок обращений к архитекторам на задачу "
-                                                  f"({S.MAX_ARCH_CALLS_PER_TASK})"}
-            if not st.take("arch_calls", S.MAX_ARCH_CALLS_PER_DAY):
-                return {"status": "budget", "why": f"суточный потолок обращений к архитекторам "
-                                                  f"({S.MAX_ARCH_CALLS_PER_DAY})"}
-            st.card_update(task_id, arch_calls=card.get("arch_calls", 0) + 1)
+        # сначала слот, потом списание: ожидание занятого слота («busy», повтор каждые ROLE_POLL_SEC*2) не
+        # списывает обращений; потолок исчерпан — слот освобождается
         slot = st.lease(list(slots), job_id)
         if not slot:
             return {"status": "busy"}
+        if spec["role"] in ("gpt", "claude"):
+            card = st.card(task_id)
+            pid = task_id if task_id.startswith("P-") else card.get("project")
+            why = None
+            if pid and not st.take(f"p:{pid}:arch", S.PROJECT_MAX_ARCH_PER_DAY):
+                why = f"суточный потолок обращений к архитекторам проекта {pid} ({S.PROJECT_MAX_ARCH_PER_DAY})"
+            elif task_id.startswith("P-"):
+                pass                                # проект: потолок на задачу не применяется, есть потолок проекта
+            elif card.get("arch_calls", 0) >= S.MAX_ARCH_CALLS_PER_TASK:
+                why = f"потолок обращений к архитекторам на задачу ({S.MAX_ARCH_CALLS_PER_TASK})"
+            if not why and not st.take("arch_calls", S.MAX_ARCH_CALLS_PER_DAY):
+                why = f"суточный потолок обращений к архитекторам ({S.MAX_ARCH_CALLS_PER_DAY})"
+            if why:
+                st.release(job_id)
+                return {"status": "budget", "why": why}
+            st.card_update(task_id, arch_calls=card.get("arch_calls", 0) + 1)
     try:
         job, files = build_job(task_id, job_id, spec)
         if r.state(slot) in ("active", "activating"):
@@ -398,6 +482,8 @@ def step_role_poll(task_id: str, job_id: str, slot: str) -> dict:
                denials=(out.get("denials") or [])[:20])
         st.card_append(task_id, "usage_log", {"job": job_id, "model": out.get("model"), "usage": usage,
                                               "seconds": out.get("seconds")})
+        pid = task_id if task_id.startswith("P-") else st.card(task_id).get("project")
+        projects.add_claude_tokens(st, pid, usage, out.get("model"))
         return {"state": "done", "out": {k: out.get(k) for k in
                                          ("ok", "error", "error_text", "result", "structured", "model",
                                           "reset_at", "finished", "seconds")}}
@@ -528,7 +614,7 @@ def step_parse(task_id: str, kind: str, out: dict, label: str) -> dict:
 
 def arch(task_id: str, who: str, purpose: str, n: int, spec_extra: dict) -> dict | str:
     """Вызов архитектора с проверкой ответа по схеме: при сбое — 1 повтор, затем ошибка задачи."""
-    kind = {"plan": "plan", "review": "review", "verdict": "verdict"}[purpose]
+    kind = {"plan": "plan", "review": "review", "verdict": "verdict", **projects.ARCH_PURPOSES}[purpose]
     last = ""
     for attempt in (1, 2):
         spec = dict(spec_extra, role=who, purpose=purpose, n=n)
@@ -556,6 +642,8 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
     st = ctx.store
     kind = plan.get("kind") or "code"
     attached = st.task_files(task_id)
+    if st.card(task_id).get("project") and kind != "code":
+        return {"ok": False, "why": "задача проекта — изменение в хранилище проекта (вид «код»)"}
     if kind == "work":
         return fix_work_plan(task_id, plan, attached)
     if attached:
@@ -565,7 +653,16 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
     gitops.fetch()
     ct = plan.get("continues_task") or ""
     pr_base = "main"
-    if ct:
+    card = st.card(task_id)
+    if card.get("stage_branch"):
+        # задача проекта: от вершины ветки этапа, PR — в ветку этапа; продолжение задач не нужно
+        ct = ""
+        pr_base = card["stage_branch"]
+        sha = gitops.remote_sha(pr_base)
+        if not sha:
+            return {"ok": False, "why": f"ветки этапа {pr_base} нет на GitHub"}
+        base = gitops.rev(f"origin/{pr_base}")
+    elif ct:
         prev = st.task(ct)
         prev_card = st.card(ct)
         branch = gitops.branch_name(ct)
@@ -628,7 +725,7 @@ def step_split(task_id: str, plan: dict, review: dict) -> None:
              [f"— {e}" for e in review.get("edits", [])[:3]]
     phase(task_id, "расхождение")
     chat = ctx.owner_chat()
-    if chat:
+    if chat and not quiet(task_id):
         ctx.tg.send(chat, f"{task_id}: архитекторы не сошлись за {S.COUNCIL_ROUNDS} раунда.\n\nGPT:\n"
                           + "\n".join(x[:200] for x in gpt[:3]) + "\n\nClaude:\n" + "\n".join(x[:200] for x in claude)
                           + "\n\nИсполнитель не запускался. Уточните задачу и поставьте её заново.")
@@ -718,7 +815,37 @@ def step_approval(task_id: str, gen: int) -> str:
     return a["decision"] if a else "wait"
 
 
+@DBOS.step()
+def step_mandate(task_id: str, gen: int, kind: str, remarks: list) -> str:
+    """Разрешение без кнопки (мандат владельца или доработка по одобренному плану): «» — нужна кнопка."""
+    from . import projects
+    st = ctx.store
+    src = projects.mandate_source(st, task_id, gen)
+    card = st.card(task_id)
+    if not src and card.get("project"):
+        # задача проекта без действующего мандата (проект остановлен, мандат отозван): кнопку владельцу
+        # не шлём — задача останавливается, планировщик проекта поставит её заново после «продолжить»
+        step_fail(task_id, "остановлена", f"{task_id}: мандат проекта {card['project']} сейчас не действует — "
+                                          "задача остановлена, проект продолжит её сам.")
+        return "stopped"
+    if not src:
+        return ""
+    if not st.auto_approve(task_id, gen, card["plan_hash"], src):
+        return "stopped"
+    st.log(task_id, "разрешено без кнопки", gen=gen, source=src, hash=card["plan_hash"][:12])
+    chat = ctx.owner_chat()
+    if chat and not card.get("project"):          # в проекте владельцу пишут только о главном
+        text = card_text(task_id, card, gen, kind, list(remarks)).rsplit("\n", 1)[0]
+        ctx.tg.send(chat, f"{text}\nЗапускаю без кнопки: {src}.")
+    return src
+
+
 def approve(task_id: str, gen: int, kind: str, remarks: list) -> str:
+    m = step_mandate(task_id, gen, kind, remarks) if ctx.store.flow_v2(task_id) else None
+    if m == "stopped":
+        return "stopped"
+    if m:
+        return "yes"
     if not step_ask_owner(task_id, gen, kind, remarks):
         return "stopped"
     waited = 0
@@ -802,6 +929,14 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
     result_path = roles.results_dir() / f"{job_id}.tar"
     if not result_path.exists():
         return {"kind": "refused", "remarks": ["исполнитель не вернул рабочую копию"]}
+    if card.get("project"):          # проект: вид хранилища по API — как в мандате проекта, иначе не отправляем
+        proj = st.project(card["project"]) or {}
+        vis = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API).visibility()
+        if proj.get("repo") != S.REPO or vis != proj.get("visibility"):
+            st.log(task_id, "отправка запрещена", why="вид хранилища", repo=S.REPO, visibility=vis,
+                   mandate=proj.get("visibility"))
+            return {"kind": "error", "why": f"хранилище {S.REPO} — {vis}, а в мандате проекта — "
+                                           f"{proj.get('visibility')}: отправка запрещена"}
     base_sha = card[f"exec_base_{gen}"]
     base = gitops.read_tar(gitops.archive(base_sha))
     result = gitops.read_tar(result_path.read_bytes())
@@ -903,6 +1038,16 @@ def step_review_input(task_id: str) -> dict:
     return {"diff": gitops.diff_text(card["task_base"], card["pushed_sha"]), "report": card.get("report")}
 
 
+def wishes_of(verdicts: dict) -> list[str]:
+    """Пожелания проверки (не блокируют приёмку): «GPT: …», «Claude: …»."""
+    return [f"{WHO.get(w, w)}: {x}" for w, v in verdicts.items() for x in (v.get("wishes") or [])][:10]
+
+
+def wishes_line(verdicts: dict) -> list[str]:
+    w = wishes_of(verdicts)
+    return [("Пожелания проверки (приёмку не блокируют): " + "; ".join(x[:200] for x in w))[:900]] if w else []
+
+
 @DBOS.step()
 def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
     st = ctx.store
@@ -910,6 +1055,14 @@ def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
     card = st.card_update(task_id, accepted=True, verdicts=verdicts, result_summary=card_report.get("summary", ""))
     phase(task_id, "сдана", pr=card.get("pr"))
     chat = ctx.owner_chat()
+    if card.get("project"):
+        from . import projects
+        if wishes_of(verdicts):                   # пожелания — в память проекта, приёмку не блокируют
+            projects.remember(st, card["project"], f"пожелания проверки {card.get('ptask') or task_id}",
+                              f"{task_id}: " + "; ".join(x[:300] for x in wishes_of(verdicts)),
+                              "оба архитектора (проверка задачи)")
+        projects.wake(card["project"])
+        return
     if chat:
         ctx.tg.send(chat, "\n".join([
             f"{task_id} готово ✅",
@@ -918,6 +1071,7 @@ def step_deliver(task_id: str, verdicts: dict, ci: str) -> None:
             f"GPT — {verdicts['gpt']['verdict']}; Claude — {verdicts['claude']['verdict']}",
             f"GPT: {verdicts['gpt'].get('summary', '')[:200]}",
             f"Claude: {verdicts['claude'].get('summary', '')[:200]}",
+            *wishes_line(verdicts),
             f"PR: {card.get('pr')}",
             usage_text(task_id),
             "Влить может только владелец (STRONG MERGE)."]))
@@ -962,6 +1116,12 @@ def review(task_id: str, gen: int, ci: str) -> dict | str:
 @DBOS.workflow()
 def launch_flow(task_id: str) -> str:
     step_init_card(task_id)
+    if ctx.store.flow_v2(task_id):             # задачи, шедшие до обновления, — прежним порядком шагов
+        tr = projects.triage(task_id)          # единый реестр: дубль / противоречие / задача проекта
+        if tr != "continue":
+            return tr
+        if files_offer(task_id) == "stopped":  # ждущие файлы без явной связи — только по «Да» владельца
+            return "stopped"
     c = council(task_id)
     if c != "agreed":
         return c
@@ -1073,8 +1233,103 @@ def step_decide(task_id: str, decision: str, hash_prefix, update_id: int) -> str
     return r
 
 
+# ---------------------------------------------------------------- файл в задачу — только с явной связью
+FILES_REPLY = {"ok_yes": "Беру файлы в задачу {t}.", "ok_no": "Хорошо, задача {t} — без файла.",
+               "late": "Время ответа вышло — файл в задачу {t} не взят. Он ждёт следующую задачу (до суток).",
+               "already": "Ответ по файлам задачи {t} уже принят.", "none": "Задача {t} не спрашивала о файлах.",
+               "stopped": "Задача {t} уже остановлена или завершена — файл не взят."}
+
+
+@DBOS.step()
+def step_files_offer(task_id: str) -> bool:
+    """Задача создана без явной связи с файлом, а ждущие файлы есть: один вопрос со списком и кнопками
+    «Да — все» / «Нет». Задача ждёт ответа до 10 минут (план совета строится на полном входе), слот не
+    занят. К задачам проекта файлы не прикрепляются и вопрос не задаётся."""
+    st = ctx.store
+    card = st.card(task_id)
+    if card.get("project") or card.get("files_offer") or st.task_files(task_id):
+        return bool(card.get("files_offer")) and not card["files_offer"].get("answer")
+    pending = st.pending_files(S.ATTACH_PENDING_SEC)
+    if not pending:
+        return False
+    st.files_offer(task_id, [f["id"] for f in pending], int(time.time()) + S.FILES_WAIT_SEC)
+    names = ", ".join(f"«{f['name']}»" for f in pending[:10])
+    st.log(task_id, "вопрос о файлах", files=[f["name"] for f in pending[:10]])
+    chat = ctx.owner_chat()
+    if chat:
+        word = "файл" if len(pending) == 1 else "файлы"
+        ctx.tg.send(chat, f"{task_id}: взять {word} {names} в эту задачу? Жду ответа {S.FILES_WAIT_SEC // 60} минут, "
+                          "потом задача пойдёт без файла.",
+                    [[("Да — все", f"fy:{task_id}"), ("Нет", f"fn:{task_id}")]])
+    return True
+
+
+@DBOS.step()
+def step_files_state(task_id: str) -> str:
+    """yes | no | wait | timeout | stopped — состояние ответа (срок проверяет база)."""
+    st = ctx.store
+    offer = st.card(task_id).get("files_offer") or {}
+    if (st.task(task_id) or {}).get("status") in ctx_final():
+        return "stopped"
+    if offer.get("answer"):
+        return offer["answer"]
+    if time.time() > offer.get("deadline", 0):
+        r = st.files_answer(task_id, "timeout", S.ATTACH_PENDING_SEC)
+        return "timeout" if r == "timeout" else (st.card(task_id).get("files_offer") or {}).get("answer", "timeout")
+    return "wait"
+
+
+@DBOS.step()
+def step_files_done(task_id: str, state: str) -> None:
+    st = ctx.store
+    offer = st.card(task_id).get("files_offer") or {}
+    taken = st.task_files(task_id)
+    st.log(task_id, "ответ о файлах", answer=state, files=[f["name"] for f in taken])
+    chat = ctx.owner_chat()
+    if state == "timeout" and chat:
+        names = [f["name"] for f in st._files(f"WHERE id IN ({','.join('?' * len(offer.get('ids') or [0]))})",
+                                               tuple(offer.get("ids") or [0]))]
+        word = "Файл" if len(names) == 1 else "Файлы"
+        ctx.tg.send(chat, f"{task_id}: {word} {', '.join(f'«{n}»' for n in names)} в задачу не взят"
+                          f"{'ы' if len(names) > 1 else ''} — ответа не было {S.FILES_WAIT_SEC // 60} минут.")
+
+
+def files_offer(task_id: str) -> str:
+    if not step_files_offer(task_id):
+        return "continue"
+    while True:
+        state = step_files_state(task_id)
+        if state == "stopped":
+            return "stopped"
+        if state != "wait":
+            step_files_done(task_id, state)
+            return "continue"
+        DBOS.recv("files", timeout_seconds=30)
+
+
+def decide_files(task_id: str, yes: bool) -> str:
+    """Ответ владельца на вопрос о файлах (из процесса его сообщения)."""
+    r = step_decide_files(task_id, "yes" if yes else "no")
+    if r == "ok":
+        DBOS.send(f"task-{task_id}", "files", topic="files")
+        r = "ok_yes" if yes else "ok_no"
+    return FILES_REPLY[r].format(t=task_id)
+
+
+@DBOS.step()
+def step_decide_files(task_id: str, answer: str) -> str:
+    r = ctx.store.files_answer(task_id, answer, S.ATTACH_PENDING_SEC)
+    ctx.store.log(task_id, "решение владельца о файлах", answer=answer, result=r)
+    return r
+
+
 def decide(task_id: str, decision: str, hash_prefix, update_id: int) -> str:
-    """Вызывается из процесса сообщения владельца (handle_update)."""
+    """Вызывается из процесса сообщения владельца (handle_update). M-… — мандат, P-… — проект."""
+    from . import projects
+    if task_id.startswith("M-"):
+        return projects.step_decide_mandate(int(task_id[2:]), decision, hash_prefix, update_id)
+    if task_id.startswith("P-"):
+        return projects.decide_project(task_id, decision, hash_prefix, update_id)
     r = step_decide(task_id, decision, hash_prefix, update_id)
     if r == "ok":
         DBOS.send(f"task-{task_id}", decision, topic="approval")

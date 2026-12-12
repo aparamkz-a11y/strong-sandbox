@@ -119,6 +119,8 @@ WORK_RESULT_EXT = (".xlsx", ".docx", ".pdf", ".md")
 WORK_MAX_FILE = 20 * 1024 * 1024
 WORK_MAX_TOTAL = 50 * 1024 * 1024
 WORK_MAX_RESULTS = 10
+FILES_WAIT_SEC = _int("STRONG_FILES_WAIT_SEC", 600)   # ответ на «Взять файл … в эту задачу?» — до 10 минут
+WATCHDOG_DELAY = _int("STRONG_WATCHDOG_DELAY", 60)    # сторож процессов — через минуту после запуска ядра
 ATTACH_PENDING_SEC = 24 * 3600              # файл без задачи прикрепляется к задаче, поставленной в течение суток
 RENDER_TIMEOUT_SEC = _int("STRONG_RENDER_TIMEOUT_SEC", 5 * 60)
 OFFICE_PYTHON = os.environ.get("STRONG_OFFICE_PYTHON", "/opt/strong/office-venv/bin/python")
@@ -131,3 +133,15 @@ def read_secret_file(path: Path) -> str:
         return path.read_text().strip()
     except FileNotFoundError:
         return ""
+
+# ---------------------------------------------------------------- ПРОЕКТНЫЙ РЕЖИМ
+PROJECT_SLOTS = _int("STRONG_PROJECT_SLOTS", 3)                    # задач проекта одновременно (слоты исполнителей)
+DAILY = os.environ.get("STRONG_DAILY", "1") != "0"     # сводка в 09:00 и копия знаний (в тестах выключено)
+PROJECT_MAX_TASKS_PER_DAY = _int("STRONG_PROJECT_MAX_TASKS_PER_DAY", 15)   # внутри общих потолков
+PROJECT_MAX_FIRES_PER_DAY = _int("STRONG_PROJECT_MAX_FIRES_PER_DAY", 40)
+PROJECT_MAX_ARCH_PER_DAY = _int("STRONG_PROJECT_MAX_ARCH_PER_DAY", 150)
+PROJECT_CLAUDE_SHARE = _int("STRONG_PROJECT_CLAUDE_SHARE", 20)     # % недели Claude на проект по умолчанию
+PROJECT_POLL_SEC = _int("STRONG_PROJECT_POLL_SEC", 20)
+STAGE_REVIEW_ROUNDS = 2
+STAGE_PREFIX = "stage/"                                            # ветки этапов; ядро не пишет в main никогда
+

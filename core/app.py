@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, gitops, launch, roles, settings as S
+from . import clients, flag, flagkeeper, gitops, launch, memory, projects, recovery, roles, settings as S
 from .store import FINAL, Store
 
 log = logging.getLogger("strong")
@@ -102,13 +102,24 @@ def command_word(text: str, commas: bool = True) -> str:
     return word
 
 
-APPROVE_RE = re.compile(r"^/(да|yes)(?:@\w+)?\s+(T-\d{4})(?:\s+([0-9a-f]{8,64}))?$", re.I)
-DECLINE_RE = re.compile(r"^/(нет|no)(?:@\w+)?\s+(T-\d{4})(?:\s+([0-9a-f]{8,64}))?$", re.I)
-CALLBACK_RE = re.compile(r"^(da|net):(T-\d{4}):([0-9a-f]{8})$")
+# T-0001 — задача, M-001 — мандат, P-001 — проект (карточка проекта и есть его мандат)
+APPROVE_RE = re.compile(r"^/(да|yes)(?:@\w+)?\s+(T-\d{4}|M-\d{3}|P-\d{3})(?:\s+([0-9a-f]{8,64}))?$", re.I)
+DECLINE_RE = re.compile(r"^/(нет|no)(?:@\w+)?\s+(T-\d{4}|M-\d{3}|P-\d{3})(?:\s+([0-9a-f]{8,64}))?$", re.I)
+CALLBACK_RE = re.compile(r"^(da|net):(T-\d{4}|M-\d{3}|P-\d{3}):([0-9a-f]{8})$")
+MANDATE_WORDS = {"мандат", "/мандат", "/mandate"}
+REVOKE_WORDS = {"отозвать мандат", "/отозвать_мандат", "/revoke"}
+
+
+FILES_CB_RE = re.compile(r"^(fy|fn):(T-\d{4})$")
+FILES_RE = re.compile(r"^/(файлы_да|файлы_нет)\s+(T-\d{4})$")
 
 
 def callback_text(data: str) -> str:
-    """Кнопка карточки → команда владельца: «da:T-0001:хеш» → «/да T-0001 хеш»."""
+    """Кнопка карточки → команда владельца: «da:T-0001:хеш» → «/да T-0001 хеш»;
+    вопрос о файлах: «fy:T-0001» → «/файлы_да T-0001»."""
+    f = FILES_CB_RE.fullmatch(data or "")
+    if f:
+        return f"/{'файлы_да' if f.group(1) == 'fy' else 'файлы_нет'} {f.group(2)}"
     m = CALLBACK_RE.fullmatch(data or "")
     if not m:
         return ""
@@ -131,11 +142,21 @@ def route(text: str) -> tuple[str, str]:
         return "status", ""
     if low.startswith("/pair"):
         return "pair", t[5:].strip()
+    plain = " ".join(low.strip(" .!").split())
+    if S.LAUNCH and plain in MANDATE_WORDS:
+        return "mandate", ""
+    if S.LAUNCH and plain in REVOKE_WORDS:
+        return "revoke", ""
     if S.LAUNCH:
+        f = FILES_RE.match(" ".join(t.split()).lower().replace("t-", "T-"))
+        if f:
+            return "files", f"{'yes' if f.group(1) == 'файлы_да' else 'no'} {f.group(2)}"
         for kind, rx in (("approve", APPROVE_RE), ("decline", DECLINE_RE)):
             m = rx.match(" ".join(t.split()))
             if m:
                 return kind, f"{m.group(2).upper()} {m.group(3) or ''}".strip()
+    if S.LAUNCH and projects.is_project_order(t):
+        return "task", t                           # «Проект: …» — общая задача владельца (проект)
     for prefix in ("/task ", "/задача ", "задача:"):
         if low.startswith(prefix):
             return "task", t[len(prefix):].strip()
@@ -349,7 +370,13 @@ def step_hermes(update_id: int, user_text: str) -> dict:
 @DBOS.step()
 def step_new_task(text: str, key: str | None = None, turn_id: int | None = None, allow_new: bool = True) -> dict:
     """key — ключ идемпотентности. Шаг может выполниться второй раз (ядро упало после записи задачи,
-    но до записи итога шага): с тем же ключом вернётся прежняя задача, existing=True."""
+    но до записи итога шага): с тем же ключом вернётся прежняя задача, existing=True.
+    «Проект: …» — общая задача владельца: создаётся проект (P-…), а не задача."""
+    if S.LAUNCH and projects.is_project_order(text):
+        r = projects.step_new_project(text, "hermes" if turn_id else "telegram", key or "")
+        if not r["ok"]:
+            return {"ok": False, "why": "project", "reason": r["reason"]}
+        return {"ok": True, "task_id": r["project_id"], "existing": r["repeat"]}
     task_id, why = store.create_task_limited(text, S.MAX_TASKS_PER_DAY, key=key, turn_id=turn_id,
                                              allow_new=allow_new)
     if why == "stopped":
@@ -374,9 +401,14 @@ def step_new_task(text: str, key: str | None = None, turn_id: int | None = None,
         return {"ok": True, "task_id": task_id, "existing": True}
     event("task_created", task_id=task_id)
     if S.LAUNCH:
-        files = store.attach_pending(task_id, S.ATTACH_PENDING_SEC)
-        if files:
-            store.log(task_id, "вложения", files=[f["name"] for f in files])
+        # файл — в задачу только с явной связью (решение владельца 12.12): подпись к файлу в сообщении,
+        # из которого поставлена задача, или это сообщение — ответ на сообщение с файлом / на «Файл получен».
+        # Остальные ждущие файлы ядро предложит вопросом «Взять файл … в эту задачу?» (launch.files_offer).
+        src = turn_id if turn_id else (int(key[4:]) if key and key.startswith("upd:") else None)
+        if src is not None:
+            files = store.attach_linked(task_id, [src, store.reply_target(src)], S.ATTACH_PENDING_SEC)
+            if files:
+                store.log(task_id, "вложения", files=[f["name"] for f in files], link="подпись или ответ")
     return {"ok": True, "task_id": task_id, "existing": False}
 
 
@@ -544,12 +576,18 @@ def handle_update(update_id: int) -> str:
         if got["got"]:
             lines.append("Файл получен: " + ", ".join(got["got"]) + ".")
         lines += [f"Файл {n} не принят: {why}." for n, why in got["failed"]]
+        if text and memory.SAVE_RE.match(text):        # «в память»: документ — в память, задача не ставится
+            saved = step_memory_save(update_id, memory.SAVE_RE.match(text).group(1))
+            step_send(chat_id, ("Сохранил в память: " + ", ".join(saved)) if saved else
+                      "Не сохранил: в документе похоже на ключ, пароль или номер карты — такое в память не пишу.")
+            return "memory"
         if not text:
-            lines.append("Напишите, что с ним сделать, — я поставлю задачу, результат пришлю файлом.")
-            step_send(chat_id, " ".join(lines))
+            lines.append("Напишите, что с ним сделать (можно ответом на это сообщение), — я поставлю задачу, "
+                         "результат пришлю файлом.")
+            step_send_file_ack(chat_id, " ".join(lines), update_id)
             return "file"
         if got["failed"]:
-            step_send(chat_id, " ".join(lines))
+            step_send_file_ack(chat_id, " ".join(lines), update_id)
 
     if not text and S.LAUNCH and step_has_voice(update_id):
         text = launch.transcribe(update_id)       # локально, роль voice без сети
@@ -560,16 +598,35 @@ def handle_update(update_id: int) -> str:
         kind, arg = route(text)
         if kind == "pair":
             kind = "chat"
+    if kind == "files":
+        yes, task_id = arg.split(" ", 1)
+        step_send(chat_id, launch.decide_files(task_id, yes == "yes"))
+        return kind
     if kind in ("approve", "decline"):
         task_id, _, h = arg.partition(" ")
         step_send(chat_id, launch.decide(task_id, "yes" if kind == "approve" else "no", h or None, update_id))
         return kind
     if kind in ("stop", "go"):
-        step_send(chat_id, mode_reply(kind, step_mode(update_id, kind)))
+        reply = mode_reply(kind, step_mode(update_id, kind))
+        if kind == "go" and S.LAUNCH:
+            resumed = projects.step_go_all_projects()
+            for pid in resumed:
+                projects.wake(pid)
+            if resumed:
+                reply += " Проекты продолжают с того же места: " + ", ".join(resumed) + "."
+        step_send(chat_id, reply)
         return kind
     if kind == "status":
         step_send(chat_id, step_status_text())
         return "status"
+    if kind == "mandate":
+        reply = projects.step_show_mandate()
+        if reply:
+            step_send(chat_id, reply)
+        return "mandate"
+    if kind == "revoke":
+        step_send(chat_id, projects.step_revoke_mandates())
+        return "revoke"
     if kind == "pair":
         step_drop_pair_code()
         step_send(chat_id, "Связь уже установлена.")
@@ -583,8 +640,36 @@ def handle_update(update_id: int) -> str:
             step_send(chat_id, created["reason"])
             return "limit"
         start_task(created["task_id"])
+        if created["task_id"].startswith("P-"):
+            step_send(chat_id, f"Проект {created['task_id']} принят. Архитекторы составляют план проекта — "
+                               "пришлю карточку проекта на утверждение.")
+            return "project"
         step_send(chat_id, f"Задача {created['task_id']} принята. Сообщу о каждом шаге здесь.")
         return "task"
+    if kind == "chat" and S.LAUNCH and text:
+        pc = step_project_command(text)
+        if pc and pc[0] == "pstop":
+            res = step_stop_project(pc[1])
+            cancel_task_flows(res["tasks"])
+            step_send(chat_id, f"Проект {pc[1]} остановлен за {res['seconds']} с: задач остановлено "
+                               f"{len(res['tasks'])}, слотов погашено {len(res['slots'])}. Остальные задачи и проекты "
+                               "не затронуты. Продолжить — «продолжить <имя проекта>» или /go.")
+            return "project_stop"
+        if pc and pc[0] == "pgo":
+            step_send(chat_id, projects.step_go_project(pc[1]))
+            projects.wake(pc[1])
+            return "project_go"
+        q = memory.ASK_RE.match(text)
+        if q:
+            step_send(chat_id, step_memory_answer(q.group(1)))
+            return "memory_answer"
+        if command_word(text) in ("сводка", "/сводка", "/summary"):
+            step_send(chat_id, projects.step_summary() or "Идущих проектов нет — сводки нет.")
+            return "summary"
+        m = projects.LIMIT_RE.match(text)
+        if m:
+            step_send(chat_id, projects.step_limit_report(int(m.group(1))))
+            return "limit_pct"
     if not text:
         step_send(chat_id, "Голосовые сообщения на этапе А не обрабатываются. Напишите текстом.")
         return "voice"
@@ -599,6 +684,65 @@ def handle_update(update_id: int) -> str:
                        + (f" Модель вернётся примерно в {when} по Астане." if when else "")
                        + " Работают команды: «статус», «стоп», «продолжить», «задача: …».")
     return "fallback"
+
+
+def startup_migrate() -> None:
+    """Разовый перенос процессов проектов прежних версий (recovery.migrate). Повтор после сбоя безопасен."""
+    try:
+        moved = recovery.close_listed(store, projects.remember) + recovery.migrate(store, projects.remember)
+        if moved:
+            event("dbos_migrated", items=moved)
+    except Exception as e:
+        log.exception("перенос процессов прежних версий")
+        event("dbos_recovery_error", error=str(e)[:300])
+
+
+def startup_watchdog(stop_event: threading.Event) -> None:
+    """Сторож: у проектов в работе и незавершённых задач есть живой процесс. Через S.WATCHDOG_DELAY после
+    запуска: поднятые процессы успевают запустить свои; копия ядра, прожившая секунды (двойной перезапуск
+    при установке), сторожа не запускает."""
+    if stop_event.wait(S.WATCHDOG_DELAY):
+        return
+    try:
+        w = recovery.watchdog(store, FINAL)
+        if w["projects"] or w["tasks"]:
+            event("dbos_orphans", projects=w["projects"], tasks=w["tasks"])
+            log.warning("процессы без хода после обновления: проекты %s, задачи %s", w["projects"], w["tasks"])
+        chat = owner_chat()
+        if w["lines"] and chat:
+            tg.send(chat, "\n".join(w["lines"]))
+    except Exception as e:                          # сторож не должен мешать ядру работать
+        log.exception("проверка процессов после обновления")
+        event("dbos_recovery_error", error=str(e)[:300])
+
+
+@DBOS.step()
+def step_send_file_ack(chat_id: int, text: str, update_id: int) -> None:
+    mid = tg.send(chat_id, text)
+    store.save_msg_ref(mid, update_id, None, by_bot=True)
+
+
+@DBOS.step()
+def step_memory_save(update_id: int, note: str) -> list[str]:
+    files = [f for f in store.update_files(update_id) if f.get("path") and not f.get("error")]
+    saved = memory.save_documents(files, note)
+    event("memory_saved", files=len(saved))
+    return saved
+
+
+@DBOS.step()
+def step_memory_answer(query: str) -> str:
+    return memory.answer(query)
+
+
+@DBOS.step()
+def step_project_command(text: str):
+    return projects.project_command(store, text)
+
+
+@DBOS.step()
+def step_stop_project(pid: str) -> dict:
+    return projects.stop_project_now(pid)
 
 
 @DBOS.step()
@@ -733,6 +877,9 @@ def step_status_text() -> str:
 
 
 def start_task(task_id: str) -> None:
+    if S.LAUNCH and task_id.startswith("P-"):
+        projects.start_project(task_id)  # совет плана проекта → карточка проекта → этапы
+        return
     if S.LAUNCH:
         launch.start(task_id)          # совет → разрешение → исполнитель → проверка (ЗАПУСК-1)
         return
@@ -820,7 +967,8 @@ def files_note() -> str:
         return ""
     return ("[STRONG вложения владельца, ещё не в задаче: " + "; ".join(f"{f['name']} ({kb(f['size'])})"
                                                                        for f in pending[:10])
-            + ". Задача, которую ты поставишь, получит их; результат будет файлами.]")
+            + ". Файл попадёт в задачу, только если он подписан задачей, задача — ответ на сообщение с файлом, "
+              "или владелец ответит «Да» на вопрос ядра «Взять файл в эту задачу?». Результат будет файлами.]")
 
 
 def from_owner(user_id, chat_id, chat_type: str) -> bool:
@@ -871,6 +1019,8 @@ def poll_loop(stop_event: threading.Event) -> None:
                 chat = msg.get("chat") or {}
                 user_id, chat_id, chat_type = sender.get("id", 0), chat.get("id", 0), chat.get("type", "")
                 store.save_update(uid, chat_id, chat_type, user_id, text)
+                if S.LAUNCH and not u.get("callback_query"):     # для связи «ответ на сообщение с файлом»
+                    store.save_msg_ref(msg.get("message_id"), uid, (msg.get("reply_to_message") or {}).get("message_id"))
                 if voice and not text and voice.get("file_id"):
                     store.save_voice(uid, str(voice["file_id"])[:300], int(voice.get("duration") or 0))
                 if S.LAUNCH and not u.get("callback_query"):
@@ -913,6 +1063,10 @@ class CoreAPI(BaseHTTPRequestHandler):
             return self._reply(401, {"error": "нет доступа"})
         if self.path == "/status":
             return self._reply(200, {"text": step_status_text()})
+        if self.path.startswith("/memory?"):        # поиск по памяти (только чтение, ответ — со ссылкой на файл)
+            from urllib.parse import parse_qs, urlparse
+            q = (parse_qs(urlparse(self.path).query).get("q") or [""])[0][:200]
+            return self._reply(200, {"text": memory.answer(q)})
         self._reply(404, {"error": "нет такого инструмента"})
 
     def do_POST(self):
@@ -936,6 +1090,9 @@ class CoreAPI(BaseHTTPRequestHandler):
                     return self._reply(409, {"error": "действует СТОП; снимает его только владелец командой /go"})
                 return self._reply(429 if created["why"] == "limit" else 409, {"error": created["reason"]})
             start_task(created["task_id"])   # номер процесса = номер задачи: второй раз не запустится
+            if created["task_id"].startswith("P-") and not created["existing"]:
+                notify(f"Проект {created['task_id']} принят (поставил Стронг). Архитекторы составляют план "
+                       "проекта — пришлю карточку на утверждение.")
             # Подтверждение владельцу ядро соберёт из базы в конце хода (задачи с этим turn_id).
             return self._reply(200, {"task_id": created["task_id"], "existing": created["existing"]})
         if self.path == "/stop":
@@ -1013,13 +1170,23 @@ def main() -> None:
         gitops.install_git_auth(S.GITHUB_TOKEN, S.GIT_REMOTE)
         bind_launch()
         store.release_dead_leases()
-    config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}"}
+        store.mark_flow_v2()
+        store.migrate_rewritten()
+    # Постоянная версия приложения: DBOS поднимает ждущие процессы только своей версии (recovery.py).
+    config: DBOSConfig = {"name": "strong-core", "system_database_url": f"sqlite:///{S.DBOS_PATH}",
+                          "application_version": recovery.APP_VERSION}
     DBOS(config=config)
     install_redaction()
     DBOS.launch()   # незавершённые процессы продолжатся с невыполненного шага
     install_redaction()
+    if S.LAUNCH:
+        startup_migrate()
     stop_event = threading.Event()
     threading.Thread(target=flag_loop, args=(stop_event,), daemon=True).start()
+    if S.LAUNCH and S.DAILY:     # сводка владельцу в 09:00 по Астане и копия знаний раз в сутки
+        threading.Thread(target=projects.daily_loop, args=(stop_event,), daemon=True, name="strong-daily").start()
+    if S.LAUNCH:
+        threading.Thread(target=startup_watchdog, args=(stop_event,), daemon=True, name="strong-watchdog").start()
     server = ThreadingHTTPServer(("127.0.0.1", S.CORE_HTTP_PORT), CoreAPI)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     log.info("ядро запущено")
