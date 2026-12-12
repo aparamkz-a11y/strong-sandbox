@@ -30,4 +30,8 @@ def round_tube_mass(outer_diameter_mm, wall_mm, length_mm, density_kg_m3=7850.0)
         Fraction(math.pi) * t * (Fraction(outer_diameter_mm) - t)
         * Fraction(length_mm) * Fraction(density_kg_m3) / 10**9
     )
-    return float(result)
+    try:
+        return float(result)
+    except OverflowError:
+        # масса за пределами диапазона float: возвращаем бесконечность вместо исключения
+        return math.inf
