@@ -13,7 +13,7 @@ def call(**over):
 
 
 def test_default_density():
-    assert round_tube_mass(60, 3, 1000) == pytest.approx(4.21712, abs=1e-5)
+    assert round_tube_mass(60, 3, 1000) == pytest.approx(4.21712, abs=5e-6, rel=0)
 
 
 def test_explicit_density():
