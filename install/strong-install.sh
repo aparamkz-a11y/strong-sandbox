@@ -249,6 +249,12 @@ done
 # читают файл на вход (StandardInput=file:…), без файла они не запускаются.
 [ -e "$ETC/secrets/claude_oauth_token" ] || (umask 077; echo "STRONG-PLACEHOLDER" > "$ETC/secrets/claude_oauth_token")
 chmod 600 "$ETC/secrets/claude_oauth_token"
+# PR (2): ключи хранилищ вводит владелец (strong-secrets repos). До этого — заглушки: ядро читает их как «ключа нет»,
+# а юнит ядра без файла не запустится (LoadCredential).
+for k in github_token_private github_token_crm_ro; do
+  [ -e "$ETC/secrets/$k" ] || (umask 077; echo "STRONG-PLACEHOLDER" > "$ETC/secrets/$k")
+  chmod 600 "$ETC/secrets/$k"
+done
 # Настройки Hermes: без терминала, файлов и браузера; узкие инструменты Стронга (MCP).
 HH="$VAR/home/hermes/.hermes"
 install -d -o strong-hermes -g strong-hermes -m 700 "$HH"

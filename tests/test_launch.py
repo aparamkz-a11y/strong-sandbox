@@ -98,6 +98,9 @@ class World:
         self.triage = lambda order: {"verdict": "вне проектов", "project": "", "task_key": "", "question": "",
                                      "options": [], "stage_no": 0}
         self.private = False        # вид хранилища по API (GET /repos/…)
+        self.repo_private: dict[str, bool] = {}   # PR (2): вид других хранилищ по API (владелец/имя → закрыто)
+        self.import_reviews: list = []            # ответы Claude по списку копии CRM
+        self.import_verdicts = lambda who, n: {"verdict": "ПРИНЯТЬ", "exclude": [], "remarks": []}
         self.prs: dict[str, dict] = {}
         self.checks = "success"
         self.tg_files: dict[str, bytes] = {}   # файлы владельца в «Telegram»: номер → содержимое
@@ -175,10 +178,15 @@ class World:
         if err:
             return dict({"ok": False, "error_text": "лимит"}, **err), None
         if kind in ("codex", "claude-arch") and any(f"-{p}" in jid for p in ("project_plan", "stage_verdict",
-                                                                             "rewrite", "triage", "project_review")):
+                                                                             "rewrite", "triage", "project_review",
+                                                                             "import_review", "import_verdict")):
             who = "gpt" if kind == "codex" else "claude"
             with self.lock:
-                if "-project_plan" in jid:
+                if "-import_review" in jid:
+                    r = self.import_reviews.pop(0) if self.import_reviews else {"exclude": [], "keep": [], "notes": ""}
+                elif "-import_verdict" in jid:
+                    r = self.import_verdicts(who, int(jid.split("-import_verdict")[1].split("-")[0]))
+                elif "-project_plan" in jid:
                     r = self.project_plans.pop(0) if self.project_plans else None
                 elif "-project_review" in jid:
                     r = self.reviews.pop(0) if self.reviews else AGREE
@@ -325,6 +333,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, [{"html_url": W.prs[head]["url"]}] if head in W.prs else [])
         if u.path.endswith(f"/repos/{REPO}"):
             return self._json(200, {"full_name": REPO, "private": W.private})
+        name = u.path.split("/repos/", 1)[-1]
+        if "/repos/" in u.path and name in W.repo_private:     # PR (2): другие хранилища
+            return self._json(200, {"full_name": name, "private": W.repo_private[name], "default_branch": "main"})
         if "/check-runs" in u.path:
             return self._json(200, {"check_runs": [{"status": "completed",
                                                     "conclusion": W.checks}]})
@@ -376,7 +387,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"model": "hermes-agent", "choices": [{"message": {"content": "Ответ Стронга"},
                                                                          "finish_reason": "stop"}]})
         if u.path.endswith("/pulls"):
-            url = f"https://github.com/{REPO}/pull/{len(W.prs) + 1}"
+            repo = u.path.split("/repos/", 1)[-1].rsplit("/pulls", 1)[0]
+            url = f"https://github.com/{repo}/pull/{len(W.prs) + 1}"
             with W.lock:
                 W.prs[data["head"]] = dict(data, url=url)
             return self._json(201, {"html_url": url})
