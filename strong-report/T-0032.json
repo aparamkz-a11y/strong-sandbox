@@ -1,0 +1,1 @@
+{"task_id": "T-0032", "status": "готово", "summary": "Реализован расчёт массы профильной трубы с порядком умножения, исключающим промежуточное переполнение, и добавлен регрессионный тест на очень большие размеры.", "files": ["sandbox/profile_tube.py", "tests/sandbox/test_profile_tube.py", "strong-report/T-0032.json"], "tests": "python3 -m pytest -q tests/sandbox: 52 passed"}
