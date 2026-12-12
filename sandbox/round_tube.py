@@ -1,6 +1,7 @@
 """Теоретическая масса круглой трубы (вымышленные данные, только стандартная библиотека)."""
 
 import math
+from fractions import Fraction
 
 
 def _check_positive(name, value):
@@ -22,4 +23,11 @@ def round_tube_mass(outer_diameter_mm, wall_mm, length_mm, density_kg_m3=7850.0)
     _check_positive("density_kg_m3", density_kg_m3)
     if not 2 * wall_mm < outer_diameter_mm:
         raise ValueError("wall_mm: должно выполняться 2 * wall_mm < outer_diameter_mm")
-    return math.pi * wall_mm * (outer_diameter_mm - wall_mm) * length_mm * density_kg_m3 * 1e-9
+    # Точная рациональная арифметика: промежуточные произведения не переполняют float
+    # даже для очень больших int; округление происходит один раз в конце.
+    t = Fraction(wall_mm)
+    result = (
+        Fraction(math.pi) * t * (Fraction(outer_diameter_mm) - t)
+        * Fraction(length_mm) * Fraction(density_kg_m3) / 10**9
+    )
+    return float(result)

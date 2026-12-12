@@ -42,3 +42,9 @@ def test_invalid_argument(idx, bad):
     args[idx] = bad
     with pytest.raises(ValueError):
         round_tube_mass(*args)
+
+
+def test_huge_int_with_tiny_length_no_overflow():
+    # промежуточное произведение вышло бы за диапазон float, итог представим
+    result = round_tube_mass(10**400, 1, 1e-200)
+    assert result == pytest.approx(2.46615e195, rel=1e-4)
