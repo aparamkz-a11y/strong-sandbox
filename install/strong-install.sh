@@ -48,8 +48,8 @@ SRC=$OPT/src
 VAR=/var/lib/strong
 ETC=/etc/strong
 LOGD=/var/log/strong
-SLOTS=(exec1 exec2 exec3 arch-claude arch-gpt voice)
-ROLE_USERS=(strong-exec1 strong-exec2 strong-exec3 strong-arch-claude strong-arch-gpt strong-voice)
+SLOTS=(exec1 exec2 exec3 arch-claude arch-gpt voice scout)
+ROLE_USERS=(strong-exec1 strong-exec2 strong-exec3 strong-arch-claude strong-arch-gpt strong-voice strong-scout)
 ALL_USERS=(strong-core strong-hermes strong-proxy "${ROLE_USERS[@]}")
 
 say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }

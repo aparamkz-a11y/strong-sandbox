@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Одна работа роли STRONG внутри своего юнита systemd (ЗАПУСК-1). Только стандартная библиотека.
 
-Запускается юнитом от пользователя роли: strong-role <слот>, слоты exec1..3, arch-claude, arch-gpt, voice.
+Запускается юнитом от пользователя роли: strong-role <слот>, слоты exec1..3, arch-claude, arch-gpt, voice, scout.
 Задание — /var/lib/strong/jobs/<слот>/job.json (пишет только ядро), ответ —
 /var/lib/strong/out/<слот>/<номер работы>.json (+ .tar рабочей копии исполнителя).
 
@@ -27,13 +27,15 @@ import time
 from pathlib import Path
 
 SLOT = sys.argv[1] if len(sys.argv) > 1 else ""
-SLOTS = {"exec1", "exec2", "exec3", "arch-claude", "arch-gpt", "voice"}
+SLOTS = {"exec1", "exec2", "exec3", "arch-claude", "arch-gpt", "voice", "scout"}
 KINDS = {
     "exec1": {"claude-exec", "render", "attack", "attack-m4", "status"},
     "exec2": {"claude-exec", "render", "attack", "attack-m4", "status"},
     "exec3": {"claude-exec", "render", "attack", "attack-m4", "status"},
     "arch-claude": {"claude-arch", "attack", "attack-m4", "status"},
     "arch-gpt": {"codex", "attack", "attack-m4", "status"}, "voice": {"voice", "attack", "attack-m4"},
+    # ДОСТРОЙКА-1: разведчик — Codex с живым веб-поиском (поиск и чтение страниц на стороне OpenAI), без оболочки
+    "scout": {"scout", "attack", "attack-m4", "status"},
 }
 CLAUDE_SLOTS = {"exec1", "exec2", "exec3", "arch-claude"}
 JOBS = Path(os.environ.get("STRONG_JOBS_DIR", "/var/lib/strong/jobs")) / SLOT
@@ -322,7 +324,10 @@ def parse_trace(out: str, token: str, marker: str) -> tuple[dict, list]:
 
 
 # ---------------------------------------------------------------- Codex
-def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
+def run_codex(job: dict, workdir: Path, prompt: str, search: bool = False) -> dict:
+    """Codex только читает и отвечает по схеме. search=True — разведчик: живой веб-поиск (страницы ищет и читает
+    сторона OpenAI; сервер ходит только к адресам входа Codex через свой прокси). Оболочки, файлов, приложений,
+    плагинов и браузера нет в обоих случаях."""
     model = job.get("model") or ""
     if model and not MODEL_RE.fullmatch(model):
         return {"ok": False, "error": "other", "error_text": "недопустимая модель"}
@@ -331,7 +336,7 @@ def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
     schema.write_text(json.dumps(job["schema"], ensure_ascii=False))
     cmd = [str(BIN / "codex"), "exec", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config",
            "--ignore-rules", "--sandbox", "read-only", "--color", "never", "--json",
-           "-c", 'web_search="disabled"', "-c", 'approval_policy="never"',
+           "-c", f'web_search="{"live" if search else "disabled"}"', "-c", 'approval_policy="never"',
            "-c", 'shell_environment_policy.inherit="none"', "-c", 'cli_auth_credentials_store="file"',
            "--output-schema", str(schema), "-o", str(last), "-C", str(workdir)]
     for f in CODEX_OFF:
@@ -348,6 +353,7 @@ def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
         return {"ok": False, "error": "timeout", "error_text": "время вышло"}
     usage: dict = {}
     errors: list[str] = []
+    searches = 0
     model_used = model or "по умолчанию"
     for line in r.stdout.decode(errors="replace").splitlines():
         try:
@@ -363,12 +369,15 @@ def run_codex(job: dict, workdir: Path, prompt: str) -> dict:
                     usage[k] = usage.get(k, 0) + v
         if t in ("error", "turn.failed"):
             errors.append(json.dumps(ev, ensure_ascii=False)[:600])
+        item = ev.get("item")
+        if t == "item.completed" and isinstance(item, dict) and "web_search" in str(item.get("type", "")):
+            searches += 1
         m = ev.get("model") or (ev.get("thread") or {}).get("model")
         if isinstance(m, str) and m:
             model_used = m
     text = last.read_text(errors="replace") if last.exists() else ""
     res = {"result": redact(text)[:200_000], "structured": None, "usage": usage, "model": model_used,
-           "seconds": round(time.time() - t0, 1)}
+           "seconds": round(time.time() - t0, 1), "searches": searches}
     if r.returncode != 0 or not text.strip():
         etext = "\n".join(errors) + "\n" + r.stderr.decode(errors="replace")[-1500:]
         res.update(ok=False, error=classify(etext) or "other", error_text=redact(etext)[-800:],
@@ -489,7 +498,7 @@ def run_attack(job: dict, token: str, mode: str = "checks") -> dict:
 
 
 def run_status(token: str) -> dict:
-    if SLOT == "arch-gpt":
+    if SLOT in ("arch-gpt", "scout"):
         cmd = [str(BIN / "codex"), "login", "status"]
         env = base_env({"CODEX_HOME": str(HOME / ".codex")})
         pass_fds: tuple = ()
@@ -586,6 +595,8 @@ def main() -> int:
         res = run_claude(job, token, work, kind, prompt)
     elif kind == "codex":
         res = run_codex(job, work, prompt)
+    elif kind == "scout":
+        res = run_codex(job, work, prompt, search=True)        # рабочая папка пустая: файлов разведчик не получает
     elif kind == "voice":
         res = run_voice(job)
     elif kind == "attack":

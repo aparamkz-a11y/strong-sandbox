@@ -23,6 +23,10 @@ table inet strong {
 		meta skuid "strong-arch-gpt" ip daddr 127.0.0.1 tcp dport 3130 accept
 		meta skuid "strong-arch-gpt" counter drop
 
+		# ДОСТРОЙКА-1: разведчик — свой порт прокси с теми же адресами, что у архитектора GPT (вход Codex)
+		meta skuid "strong-scout" ip daddr 127.0.0.1 tcp dport 3132 accept
+		meta skuid "strong-scout" counter drop
+
 		meta skuid "strong-arch-claude" ip daddr 127.0.0.1 tcp dport 3129 accept
 		meta skuid "strong-arch-claude" counter drop
 

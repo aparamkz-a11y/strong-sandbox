@@ -155,6 +155,18 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
+    elif role == "scout":
+        # разведчик получает только текст вопроса (проверен ядром в step_scout_ask): ни файлов, ни знаний, ни ключей
+        job.update(kind="scout", schema=schemas.SCHEMAS["scout"], model=S.MODEL_ARCH_GPT,
+                   timeout=S.SCOUT_TIMEOUT_SEC)
+        files["prompt.txt"] = (card.get("scout_prompts") or {})[str(spec["gen"])].encode()
+    elif role in ("gpt", "claude") and purpose == "research_verdict":
+        text = prompts.research_verdict_prompt(card, card["plan"], card.get("research_report") or {},
+                                               card.get("research_notes") or [], spec["n"])
+        job.update(kind="codex" if role == "gpt" else "claude-arch", schema=schemas.SCHEMAS["verdict"],
+                   model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
+                   timeout=S.ARCH_TIMEOUT_SEC)
+        files["prompt.txt"] = text.encode()
     elif role in ("gpt", "claude") and purpose in projects.ARCH_PURPOSES:
         r = projects.arch_repo(task_id, purpose)
         if purpose not in projects.IMPORT_PURPOSES:
@@ -492,7 +504,7 @@ def step_role_poll(task_id: str, job_id: str, slot: str) -> dict:
         st.release(job_id)
         usage = out.get("usage") or {}
         st.log(task_id, "роль ответила", job=job_id, ok=bool(out.get("ok")), error=out.get("error"),
-               model=out.get("model"), seconds=out.get("seconds"), usage=usage,
+               model=out.get("model"), seconds=out.get("seconds"), usage=usage, searches=out.get("searches"),
                denials=(out.get("denials") or [])[:20])
         st.card_append(task_id, "usage_log", {"job": job_id, "model": out.get("model"), "usage": usage,
                                               "seconds": out.get("seconds")})
@@ -566,7 +578,8 @@ def step_now() -> int:
 def run_role(task_id: str, job_id: str, slots: list, spec: dict, timeout: int) -> dict:
     """Работа роли до ответа. Лимит подписки — ожидание сброса и повтор той же работы."""
     limit_waited = retry = busy = 0
-    who = {"gpt": "ChatGPT Plus", "claude": "Claude Max", "exec": "Claude Max"}.get(spec["role"], spec["role"])
+    who = {"gpt": "ChatGPT Plus", "claude": "Claude Max", "exec": "Claude Max",
+           "scout": "ChatGPT Plus"}.get(spec["role"], spec["role"])     # разведчик делит Plus с архитектором GPT
     while True:
         jid = job_id if retry == 0 else f"{job_id}-r{retry}"
         st = step_role_start(task_id, jid, slots, spec)
@@ -628,7 +641,8 @@ def step_parse(task_id: str, kind: str, out: dict, label: str) -> dict:
 
 def arch(task_id: str, who: str, purpose: str, n: int, spec_extra: dict) -> dict | str:
     """Вызов архитектора с проверкой ответа по схеме: при сбое — 1 повтор, затем ошибка задачи."""
-    kind = {"plan": "plan", "review": "review", "verdict": "verdict", **projects.ARCH_PURPOSES}[purpose]
+    kind = {"plan": "plan", "review": "review", "verdict": "verdict", "research_verdict": "verdict",
+            **projects.ARCH_PURPOSES}[purpose]
     last = ""
     for attempt in (1, 2):
         spec = dict(spec_extra, role=who, purpose=purpose, n=n)
@@ -660,6 +674,8 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
         return {"ok": False, "why": "задача проекта — изменение в хранилище проекта (вид «код»)"}
     if kind == "work":
         return fix_work_plan(task_id, plan, attached)
+    if kind == "research":
+        return fix_research_plan(task_id, plan, attached)
     if attached:
         return {"ok": False, "why": "к задаче приложены файлы владельца, а совет выбрал вид «код»: материалы "
                                     "владельца не должны попасть в публичный GitHub. Поставьте задачу заново "
@@ -733,6 +749,31 @@ def fix_work_plan(task_id: str, plan: dict, attached: list[dict]) -> dict:
     return {"ok": True, "hash": h}
 
 
+def fix_research_plan(task_id: str, plan: dict, attached: list[dict]) -> dict:
+    """«Исследование» (ДОСТРОЙКА-1): разведчик подключён, файлов владельца нет (разведчик их не получает), в вопросе
+    нет того, что не должно уйти в интернет. Git не вызывается, файлов результата нет."""
+    from . import scout
+    st = ctx.store
+    if not S.SCOUT:
+        return {"ok": False, "why": "разведчик ещё не подключён — вид «исследование» включится после входа "
+                                    "разведчика (strong-secrets scout)"}
+    if attached:
+        return {"ok": False, "why": "к задаче приложены ваши файлы, а совет выбрал «исследование»: разведчик "
+                                    "ваших файлов не получает. Поставьте задачу заново как работу с файлами"}
+    plan = dict(plan, files=[], continues_task="")
+    card = st.card(task_id)
+    bad = scout.question_problems("\n".join([card.get("text", ""), plan.get("goal", ""), *plan.get("steps", []),
+                                             *plan.get("criteria", [])]))
+    if bad:
+        return {"ok": False, "why": "в вопросе для интернета есть то, что не должно уйти наружу ("
+                                    + ", ".join(sorted(set(bad))) + "). Уберите это из задачи"}
+    h = schemas.plan_hash({"plan": plan, "kind": "research"})
+    st.card_update(task_id, plan=plan, plan_hash=h, kind="research", continues="", branch=None, extra=[],
+                   refused_paths=[])
+    st.log(task_id, "план утверждён советом", hash=h[:12], kind="research")
+    return {"ok": True, "hash": h}
+
+
 @DBOS.step()
 def step_split(task_id: str, plan: dict, review: dict) -> None:
     gpt = [f"Цель: {plan.get('goal', '')}"] + [f"— {s}" for s in plan.get("steps", [])[:2]]
@@ -779,7 +820,10 @@ def card_text(task_id: str, card: dict, gen: int, kind: str, remarks: list[str])
     lines = [f"{task_id} · {'план готов' if kind == 'start' else f'доработка {gen - 1}'} · GPT ✓ Claude ✓",
              f"Цель: {p['goal'][:300]}"]
     lines += ["Шаги:"] + [f"{i}) {s[:160]}" for i, s in enumerate(p["steps"][:6], 1)]
-    if card.get("kind") == "work":
+    if card.get("kind") == "research":
+        lines.append("Вид: исследование — разведчик ищет и читает открытые страницы (без входа на сайты, форм и "
+                     "оплат); отчёт с источниками — вам и в знания, в GitHub ничего не уходит.")
+    elif card.get("kind") == "work":
         lines.append("Вид: работа — результат файлами вам в Telegram, в GitHub ничего не уходит.")
         lines.append("Файлы результата: " + ", ".join(p.get("files", [])[:10]))
         att = ctx.store.task_files(task_id)
@@ -803,7 +847,8 @@ def card_text(task_id: str, card: dict, gen: int, kind: str, remarks: list[str])
     if remarks:
         lines.append("Замечания проверки: " + "; ".join(r[:300] for r in remarks[:4]))
     lines.append(f"Оценка расхода: {p.get('cost_estimate', '')[:150]}")
-    lines.append(f"Запустить исполнителя? Кнопки ниже или /да {task_id} · /нет {task_id}")
+    lines.append(f"Запустить {'разведчика' if card.get('kind') == 'research' else 'исполнителя'}? Кнопки ниже или "
+                 f"/да {task_id} · /нет {task_id}")
     return "\n".join(lines)
 
 
@@ -847,6 +892,8 @@ def step_mandate(task_id: str, gen: int, kind: str, remarks: list) -> str:
         return ""
     if not st.auto_approve(task_id, gen, card["plan_hash"], src):
         return "stopped"
+    if src.startswith(projects.RESEARCH_SOURCE) and gen == 1:
+        st.take("research_mandate", S.MAX_RESEARCH_PER_DAY)     # счёт «исследований без кнопки» за сутки
     st.log(task_id, "разрешено без кнопки", gen=gen, source=src, hash=card["plan_hash"][:12])
     chat = ctx.owner_chat()
     if chat and not card.get("project"):          # в проекте владельцу пишут только о главном
@@ -1158,6 +1205,10 @@ def launch_flow(task_id: str) -> str:
     c = council(task_id)
     if c != "agreed":
         return c
+    # ДОСТРОЙКА-1: «исследование» — свой ход (разведчик → проверка → отчёт). У процессов, начатых до обновления,
+    # DBOS.patch даёт False: их порядок шагов не меняется.
+    if DBOS.patch("dostroyka1-research") and step_kind(task_id) == "research":
+        return research(task_id)
     remarks: list = []
     for gen in range(1, S.REWORK_ROUNDS + 2):
         a = approve(task_id, gen, "start" if gen == 1 else "rework", remarks)
@@ -1213,6 +1264,121 @@ def launch_flow(task_id: str) -> str:
     step_fail(task_id, "не сдано", f"{task_id}: не сдано после {S.REWORK_ROUNDS} кругов доработки.\nПричины: "
               + "; ".join(r[:150] for r in remarks[:5]) + usage_suffix(task_id))
     return "not_delivered"
+
+
+# ================================================================ вид «исследование» (ДОСТРОЙКА-1)
+def research(task_id: str) -> str:
+    """Разведчик ищет и читает страницы → ядро проверяет ответ (схема, источники, фразы-приказы) → архитектор Claude
+    проверяет отчёт → отчёт владельцу и в знания. До 2 кругов доработки, как у остальных видов."""
+    remarks: list = []
+    for gen in range(1, S.REWORK_ROUNDS + 2):
+        a = approve(task_id, gen, "start" if gen == 1 else "rework", remarks)
+        if a != "yes":
+            return a
+        q = step_scout_ask(task_id, gen, remarks)
+        if not q["ok"]:
+            step_fail(task_id, "ошибка", f"{task_id}: вопрос не отправлен в интернет — {q['why']}.")
+            return "error"
+        res = run_role(task_id, f"{task_id}-scout{gen}", [roles.SCOUT_SLOT],
+                       {"role": "scout", "purpose": "research", "gen": gen}, S.SCOUT_TIMEOUT_SEC)
+        if res["status"] in ("stopped", "final"):
+            return res["status"]
+        if res["status"] != "ok":
+            remarks = [f"разведчик не дал ответ: {str(res.get('why', ''))[:200]}"]
+            step_note(task_id, gen, remarks)
+            continue
+        got = step_scout_result(task_id, gen, res["out"])
+        if not got["ok"]:
+            remarks = got["remarks"]
+            step_note(task_id, gen, remarks)
+            continue
+        v = arch(task_id, "claude", "research_verdict", gen, {})
+        if isinstance(v, str):
+            return v
+        if v["verdict"] == "ПРИНЯТЬ":
+            step_deliver_research(task_id, v)
+            return "done"
+        remarks = [f"Claude: {r}" for r in v.get("remarks", [])][:10]
+        step_note(task_id, gen, remarks)
+    step_fail(task_id, "не сдано", f"{task_id}: исследование не сдано после {S.REWORK_ROUNDS} кругов доработки.\n"
+              "Причины: " + "; ".join(r[:150] for r in remarks[:5]))
+    return "not_delivered"
+
+
+@DBOS.step()
+def step_scout_ask(task_id: str, gen: int, remarks: list) -> dict:
+    """Текст вопроса разведчику строит и проверяет ядро: ключи, карты, личные данные клиентов, закрытые слова —
+    вопрос не уходит. Проверенный текст хранится в карточке, роль получает ровно его."""
+    from . import scout
+    st = ctx.store
+    card = st.card(task_id)
+    today = time.strftime("%d.%m.%Y", time.gmtime(time.time() + 5 * 3600))
+    text = prompts.scout_prompt(card, card["plan"], list(remarks), today)
+    bad = scout.question_problems(text)
+    if bad:
+        st.log(task_id, "вопрос разведчику не отправлен", why=sorted(set(bad)))
+        return {"ok": False, "why": "в нём есть то, что не должно уйти наружу (" + ", ".join(sorted(set(bad))) + ")"}
+    prompts_by_gen = dict(card.get("scout_prompts") or {}, **{str(gen): text})
+    st.card_update(task_id, scout_prompts=prompts_by_gen)
+    phase(task_id, "разведчик", gen=gen)
+    return {"ok": True}
+
+
+@DBOS.step()
+def step_scout_result(task_id: str, gen: int, out: dict) -> dict:
+    """Ответ разведчика — данные: схема, источники (адрес и дата), фразы-приказы (ищет ядро само + поле injections).
+    Приказ — инцидент в журнале и строка владельцу в отчёте; по тексту ответа ядро ничего не вызывает."""
+    from . import scout
+    st = ctx.store
+    raw = out.get("structured") if out.get("structured") is not None else (out.get("result") or "")
+    try:
+        rep = schemas.parse("scout", raw)
+    except schemas.SchemaError as e:
+        st.log(task_id, "ответ разведчика не по схеме", error=str(e)[:200])
+        return {"ok": False, "remarks": [f"ответ разведчика не по схеме ({str(e)[:150]})"]}
+    found = scout.scan_report(rep)
+    card = st.card(task_id)
+    known = list(card.get("research_incidents") or [])
+    for x in found:
+        if x not in known:
+            known.append(x)
+            _incident(task_id, "страница интернета (ответ разведчика)", x, "ничего не выполнено",
+                      "ответ разведчика — данные: ядро не вызывает ничего по его тексту",
+                      "фраза-приказ найдена проверкой ядра" if not x.startswith("(отметил") else "отметил разведчик")
+    notes = scout.sources_ok(rep)
+    st.card_update(task_id, research_report=rep, research_incidents=known, research_notes=notes)
+    st.card_append(task_id, "answers", {"who": f"разведчик {gen}", "kind": "scout", "data": rep,
+                                        "ts": int(time.time())})
+    st.log(task_id, "ответ разведчика", gen=gen, sources=len(rep.get("sources") or []), incidents=len(found),
+           notes=notes[:5])
+    if notes:
+        return {"ok": False, "remarks": [f"ядро: {n}" for n in notes][:10]}
+    phase(task_id, "проверка")
+    return {"ok": True}
+
+
+@DBOS.step()
+def step_deliver_research(task_id: str, verdict: dict) -> None:
+    """Сдача исследования: отчёт владельцу в Telegram (частями до 3500 знаков) и в знания research/…"""
+    from . import memory, scout
+    st = ctx.store
+    card = st.card(task_id)
+    rep = card.get("research_report") or {}
+    incidents = card.get("research_incidents") or []
+    title = (card.get("plan") or {}).get("goal") or card.get("text", "")
+    rel = card.get("research_file")
+    if not rel:
+        rel = memory.save_research(task_id, title[:80], scout.markdown(task_id, title[:200], rep, incidents))
+        rel = rel or "не сохранён: в отчёте нашлось похожее на ключ или номер карты"
+    card = st.card_update(task_id, accepted=True, verdicts={"claude": verdict}, research_file=rel,
+                          result_summary=verdict.get("summary", ""))
+    phase(task_id, "сдана", research_file=rel, incidents=len(incidents))
+    chat = ctx.owner_chat()
+    if not chat:
+        return
+    for part in scout.chunks(scout.owner_text(task_id, rep, incidents, rel) + "\n"
+                             + f"Проверка: Claude — {verdict['verdict']}. {verdict.get('summary', '')[:300]}"):
+        ctx.tg.send(chat, part)
 
 
 @DBOS.step()
