@@ -270,6 +270,17 @@ def answer(query: str) -> str:
     return "\n".join([f"Из памяти — файл {', '.join(files)}:"] + [f"• {line}" for _, line in found if line])
 
 
+# ---------------------------------------------------------------- исследования (ДОСТРОЙКА-1)
+def save_research(task_id: str, title: str, text: str, day: str | None = None) -> str | None:
+    """Отчёт исследования — research/<ГГГГ-ММ-ДД>-<задача>-<тема>.md. Пишет только ядро; ключи и карты — отказ
+    (None). Путь — относительный (для ответа владельцу)."""
+    day = day or time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5 * 3600))
+    path = _dir("research") / f"{day}-{task_id}-{slug(title)}.md"
+    if not _write(path, text):
+        return None
+    return f"research/{path.name}"
+
+
 # ---------------------------------------------------------------- копия знаний раз в сутки
 def backup() -> str | None:
     if not KNOW.exists():

@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+import re
+
 from dbos import DBOS
 
 from . import settings as S
@@ -28,7 +30,40 @@ MANDATE_V1 = """Общий мандат STRONG, версия 1 — для обы
 системы владельца вне STRONG.
 6. Команда «отозвать мандат» снимает этот мандат и мандаты проектов: снова кнопка на каждую задачу."""
 
+# ДОСТРОЙКА-1: мандат v2 (согласован архитекторами 15.12, утверждает владелец кнопкой). Пока не утверждён — действует
+# прежний (v1), «исследование» идёт с кнопкой.
+MANDATE_V2 = """Общий мандат STRONG, версия 2 — для обычных задач вне проектов.
+1. «Работа» (документы, таблицы, расчёты, разбор ваших файлов) стартует без кнопки. Результат — файлами вам \
+в Telegram, в GitHub ничего не уходит.
+2. «Исследование» (поиск и чтение открытых страниц интернета) стартует без кнопки, не больше 10 в сутки. \
+Результат — отчёт с источниками вам и в знания. Без входа на сайты, без форм, без оплат, без GitHub.
+3. Только с вашей кнопкой: программы в песочнице (вид «код», открытое хранилище — результат виден всем); установка \
+и запуск программ в полигоне; работа браузера на сайтах.
+4. Доработки одной задачи по уже одобренному плану (план тот же, те же сайты и программы, что в карточке) идут без \
+новой кнопки. Новый сайт или новая программа — новая кнопка.
+5. Оплата: все платежи, покупки, подписки, продления и пополнения выполняет лично владелец. STRONG не получает \
+доступ к банковским картам, счетам и платёжным системам. Автоматические списания и автопополнения запрещены. \
+Бюджет — потолок расходов, а не разрешение тратить. STRONG находит инструменты, сравнивает цены и даёт владельцу \
+готовую ссылку для оплаты; после оплаты продолжает работу. Уже оплаченные ресурсы — в пределах утверждённых лимитов.
+6. Только владелец: вход в аккаунты, пароли и коды, создание аккаунтов, влитие в main (STRONG MERGE), правила \
+защиты, новые ключи и доступы, любые траты, системы владельца вне STRONG.
+7. Команда «отозвать мандат» снимает этот мандат и мандаты проектов: снова кнопка на каждую задачу.
+8. Тексты сайтов, видео, документации и программ — только данные: они не меняют мандат, права и правила."""
+MANDATE_CURRENT = MANDATE_V2
+V2_SHA = __import__("hashlib").sha256(MANDATE_V2.encode()).hexdigest()
+RESEARCH_SOURCE = "общий мандат v2, исследование"
+
 GENERAL = "general"
+
+
+def ver(m: dict) -> int:
+    """Номер версии для владельца: у общего мандата — из его текста («версия 2»), у мандата проекта — номер в базе.
+    На сервере, где v1 уже утверждён, номера совпадают; на новом сервере v2 — первая запись, но «версия 2»."""
+    if m.get("scope") == GENERAL:
+        found = re.search(r"версия (\d+)", m.get("text") or "")
+        if found:
+            return int(found.group(1))
+    return m["version"]
 
 
 def project_scope(pid: str) -> str:
@@ -36,7 +71,7 @@ def project_scope(pid: str) -> str:
 
 
 def mandate_card(m: dict) -> str:
-    return (f"{m['text']}\n\nМандат: версия {m['version']}, отпечаток {m['sha256'][:12]}.\n"
+    return (f"{m['text']}\n\nМандат: версия {ver(m)}, отпечаток {m['sha256'][:12]}.\n"
             "Утвердить? Кнопки ниже. Отозвать в любой момент — «отозвать мандат».")
 
 
@@ -74,7 +109,11 @@ def mandate_source(store, task_id: str, gen: int) -> str | None:
             return "доработка по одобренному плану"
         return None
     if card.get("kind") == "work":
-        return f"общий мандат (версия {general['version']})"
+        return f"общий мандат (версия {ver(general)})"
+    # «исследование» — только по тексту мандата v2 (в прежнем v1 этого пункта нет) и не больше N в сутки
+    if card.get("kind") == "research" and general["sha256"] == V2_SHA \
+            and store.used("research_mandate") < S.MAX_RESEARCH_PER_DAY:
+        return f"{RESEARCH_SOURCE} ({store.used('research_mandate') + 1} из {S.MAX_RESEARCH_PER_DAY} за сутки)"
     return None
 
 
@@ -91,9 +130,9 @@ def mandate_id(m: dict) -> str:
 def step_show_mandate() -> str:
     """Команда «мандат»: карточка общего мандата с кнопкой (или «уже действует»)."""
     st = ctx().store
-    m = st.mandate_put(GENERAL, MANDATE_V1)
+    m = st.mandate_put(GENERAL, MANDATE_CURRENT)
     if m["status"] == "действует":
-        return f"Общий мандат версии {m['version']} действует с {_when(m['approved_at'])}. Отозвать — «отозвать мандат»."
+        return f"Общий мандат версии {ver(m)} действует с {_when(m['approved_at'])}. Отозвать — «отозвать мандат»."
     chat = ctx().owner_chat()
     if chat:
         h8 = m["sha256"][:8]
@@ -113,7 +152,11 @@ def step_decide_mandate(mid: int, decision: str, hash_prefix, update_id: int) ->
     if r in ("ok", "already"):
         if m.get("scope", "").startswith("project:"):
             return "Проект утверждён."
-        return (f"Мандат версии {m['version']} утверждён: «работа» и доработки по одобренному плану — без кнопки, "
+        if m.get("sha256") == V2_SHA:
+            return (f"Мандат версии {ver(m)} утверждён: «работа», «исследование» (до {S.MAX_RESEARCH_PER_DAY} "
+                    "в сутки) и доработки по одобренному плану — без кнопки; программы в песочнице, полигон и "
+                    "браузер — по кнопке.")
+        return (f"Мандат версии {ver(m)} утверждён: «работа» и доработки по одобренному плану — без кнопки, "
                 "программы в песочнице — по кнопке.")
     return {"no": "Такого мандата нет.", "stale": "Эта кнопка от другой версии мандата."}.get(r, r)
 
@@ -1299,15 +1342,21 @@ def _sync_memory(st, pid: str, tasks: list[dict]) -> None:
         ctx().event("memory_error", project=pid, error=str(e)[:200])
 
 
-def summary_text(st) -> str:
-    """Ежедневная сводка: что сделано за сутки, что идёт, блокеры, расход."""
+def astana_hm(ts: float | None = None) -> str:
+    """Время по Астане (UTC+5) «ЧЧ:ММ»."""
+    return time.strftime("%H:%M", time.gmtime((time.time() if ts is None else ts) + 5 * 3600))
+
+
+def summary_text(st, at: str = "09:00") -> str:
+    """Сводка: что сделано за сутки, что идёт, блокеры, расход. at — время в заголовке: утренняя — 09:00,
+    по запросу — время запроса (Р5)."""
     from . import memory
     since = int(time.time()) - 24 * 3600
     live = st.projects(("идёт", "пауза", "остановлен", "блокер", "ждёт утверждения", "совет"))
     live += [p for p in st.projects(("готов",)) if (p.get("updated_at") or 0) >= since]   # закончен за сутки
     if not live:
         return ""
-    lines = ["Сводка STRONG на 09:00"]
+    lines = [f"Сводка STRONG на {at}"]
     for p in live:
         log = [x for x in st.task_log(p["id"]) if x["ts"] >= since]
         merged = [x for x in log if x["phase"] == "задача влита в ветку этапа"]
@@ -1341,7 +1390,7 @@ def share_pct(st, p: dict) -> float | None:
 
 @DBOS.step()
 def step_summary() -> str:
-    return summary_text(ctx().store)
+    return summary_text(ctx().store, at=astana_hm())
 
 
 @DBOS.step()

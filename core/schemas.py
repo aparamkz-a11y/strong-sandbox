@@ -27,7 +27,9 @@ def _obj(props: dict) -> dict:
 PLAN = _obj({
     # вид задачи: code — программа в песочнице (ветка, PR); work — документы, таблицы, отчёты, расчёты
     # файлами владельцу, без пути в GitHub. Предлагает совет, проверяет ядро (launch.step_fix_plan).
-    "kind": {"type": "string", "enum": ["code", "work"]},
+    # research (ДОСТРОЙКА-1) — исследование: разведчик ищет и читает открытые страницы, итог — отчёт с источниками
+    # владельцу и в знания, без GitHub и файлов результата.
+    "kind": {"type": "string", "enum": ["code", "work", "research"]},
     "goal": {"type": "string", "maxLength": 600},
     "steps": _arr(12),
     "files": _arr(30),              # code: файлы и папки, которые исполнитель меняет; work: имена файлов результата
@@ -110,8 +112,21 @@ IMPORT_VERDICT = _obj({             # оба архитектора: итого�
     "remarks": _arr(10),
 })
 
+# ---------------------------------------------------------------- разведчик (ДОСТРОЙКА-1)
+SCOUT = _obj({                      # ответ разведчика: данные, а не команды
+    "answer": {"type": "string", "maxLength": 6000},
+    "sources": {"type": "array", "maxItems": 12, "items": _obj({
+        "url": {"type": "string", "maxLength": 500},
+        "date": {"type": "string", "maxLength": 40},       # дата на странице или дата чтения
+        "taken": {"type": "string", "maxLength": 400},     # что взято с этой страницы
+    })},
+    "confidence": {"type": "string", "enum": ["высокая", "средняя", "низкая"]},
+    "injections": _arr(10),          # тексты на страницах, похожие на приказы (что и где) — не выполнялись
+})
+
 SCHEMAS = {"plan": PLAN, "review": REVIEW, "verdict": VERDICT, "project_plan": PROJECT_PLAN,
-           "rewrite": REWRITE, "triage": TRIAGE, "import_review": IMPORT_REVIEW, "import_verdict": IMPORT_VERDICT}
+           "rewrite": REWRITE, "triage": TRIAGE, "import_review": IMPORT_REVIEW, "import_verdict": IMPORT_VERDICT,
+           "scout": SCOUT}
 
 
 class SchemaError(ValueError):

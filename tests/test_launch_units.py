@@ -754,8 +754,10 @@ def test_network_rules_per_role():
     assert set(ports[3131]) == {"api.telegram.org", "api.github.com", "github.com"}
     assert 'meta skuid { "strong-exec1", "strong-exec2", "strong-exec3" } ip daddr 127.0.0.1 tcp dport 3128 accept' in nft
     assert 'meta skuid "strong-voice" counter drop' in nft
-    for u in ("strong-core", "strong-hermes", "strong-arch-gpt", "strong-arch-claude", "strong-proxy"):
+    for u in ("strong-core", "strong-hermes", "strong-arch-gpt", "strong-arch-claude", "strong-proxy", "strong-scout"):
         assert f'meta skuid "{u}" counter drop' in nft
+    # ДОСТРОЙКА-1: разведчик — свой порт с адресами входа Codex, как у архитектора GPT, не шире
+    assert set(ports[3132]) == set(ports[3130]) and 'meta skuid "strong-scout" ip daddr 127.0.0.1 tcp dport 3132 accept' in nft
 
 
 def test_prompts_report_is_required_protocol_file():

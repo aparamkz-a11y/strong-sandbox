@@ -33,7 +33,8 @@ log = logging.getLogger("strong.roles")
 EXEC_SLOTS = ["exec1", "exec2", "exec3"]
 ARCH_SLOT = {"gpt": "arch-gpt", "claude": "arch-claude"}
 VOICE_SLOT = "voice"
-ALL_SLOTS = EXEC_SLOTS + list(ARCH_SLOT.values()) + [VOICE_SLOT]
+SCOUT_SLOT = "scout"                  # ДОСТРОЙКА-1: разведчик — поиск и чтение страниц (Codex, только подписка)
+ALL_SLOTS = EXEC_SLOTS + list(ARCH_SLOT.values()) + [VOICE_SLOT, SCOUT_SLOT]
 JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}")
 
 

@@ -108,6 +108,12 @@ CI_WAIT_SEC = _int("STRONG_CI_WAIT_SEC", 15 * 60)
 LIMIT_WAIT_SEC = _int("STRONG_LIMIT_WAIT_SEC", 30 * 60)   # шаг ожидания сброса лимита подписки
 LIMIT_MAX_WAIT_SEC = _int("STRONG_LIMIT_MAX_WAIT_SEC", 26 * 3600)
 
+# ДОСТРОЙКА-1: разведчик (поиск в интернете через Codex на подписке ChatGPT Plus) и вид задачи «исследование».
+# Включает strong-secrets scout после входа разведчика (STRONG_SCOUT=1); до этого совет вид «research» не предлагает.
+SCOUT = os.environ.get("STRONG_SCOUT", "") == "1"
+SCOUT_TIMEOUT_SEC = _int("STRONG_SCOUT_TIMEOUT_SEC", 15 * 60)
+MAX_RESEARCH_PER_DAY = _int("STRONG_MAX_RESEARCH_PER_DAY", 10)     # «исследование» без кнопки (мандат v2) — в сутки
+
 # Пути, которые исполнитель может менять по умолчанию; и пути, которые не разрешаются никогда.
 DEFAULT_ALLOWED = ("sandbox/", "tests/sandbox/", "strong-report/")
 FORBIDDEN = (".claude/", ".github/", ".strong/", "core/", "bin/", "hermes/", "routines/", "install/",

@@ -5,8 +5,9 @@
 set -uo pipefail
 [ "$(id -u)" = 0 ] || { echo "strong-kill запускается от root."; exit 2; }
 ROLES=(strong-exec@1.service strong-exec@2.service strong-exec@3.service strong-arch-claude.service
-       strong-arch-gpt.service strong-voice.service)
-USERS=(strong-core strong-hermes strong-exec1 strong-exec2 strong-exec3 strong-arch-claude strong-arch-gpt strong-voice)
+       strong-arch-gpt.service strong-voice.service strong-scout.service)
+USERS=(strong-core strong-hermes strong-exec1 strong-exec2 strong-exec3 strong-arch-claude strong-arch-gpt strong-voice
+       strong-scout)
 t0=$(date +%s)
 # 1) роли — первыми: systemd убивает всю cgroup каждого юнита (фон, setsid, nohup, двойной fork)
 systemctl stop "${ROLES[@]}" 2>/dev/null
