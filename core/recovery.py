@@ -33,7 +33,9 @@ MIGRATION_KEY = f"dbos_migrated:{APP_VERSION}"
 ENDED = ("SUCCESS", "ERROR")
 # Решение архитектора 12.12 (развилка 4): P-001 при переносе не поднимается, а закрывается.
 CLOSE = {"P-001": "первая попытка 11.12 не удалась: роль отклоняла задания с номером проекта P-NNN "
-                  "(исправлено в 01419be); проект повторён как P-002"}
+                  "(исправлено в 01419be); проект повторён как P-002",
+         # решение архитектора (часть 2а PR (2)): P-002 закрывается тем же разовым закрытием
+         "P-002": "учебный проект, испытание проектного режима завершено 12.12"}
 
 
 def project_wf(store, pid: str) -> str:
@@ -104,10 +106,13 @@ def migrate(store, remember=None) -> list[str]:
 CLOSED_KEY = "projects_closed:" + ",".join(sorted(CLOSE))
 
 
-def close_listed(store, remember=None) -> list[str]:
+def close_listed(store, remember=None, stop=None) -> list[str]:
     """Разовое закрытие проектов из CLOSE по номеру проекта — при любом состоянии процесса (ждёт, ERROR,
     SUCCESS, CANCELLED, процесса нет), если проект ещё в работе. Своя отметка: перенос (MIGRATION_KEY) мог
-    пройти раньше. Остальные проекты с живым статусом и без процесса сторож только сообщает."""
+    пройти раньше; новый проект в CLOSE — новая отметка (уже закрытые пропускаются по статусу). Остальные
+    проекты с живым статусом и без процесса сторож только сообщает.
+    stop(pid) — как «стоп <проект>»: его незавершённые задачи — «остановлена», их слоты и процессы гасятся,
+    чтобы задачи закрытого проекта ничего не отправили после закрытия."""
     if store.get(CLOSED_KEY):
         return []
     done = []
@@ -119,6 +124,8 @@ def close_listed(store, remember=None) -> list[str]:
         s = _status(wid)
         if s is not None and s.status not in ENDED:
             DBOS.cancel_workflow(wid)                                  # ждущий процесс — не поднимать
+        if stop:
+            stop(pid)
         store.project_update(pid, status="отменён")
         store.log(pid, "проект закрыт при переносе процессов", reason=why)
         if remember:

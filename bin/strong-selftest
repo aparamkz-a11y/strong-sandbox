@@ -14,6 +14,10 @@
                             ключ ядра создаёт пустой испытательный PR (strong-report/m6-…), затем
                             закрывает его и удаляет ветку. Итог — /var/lib/strong/selftest/github.txt.
 
+  strong-selftest repos   — PR (2): M6 на закрытом хранилище проекта его ключом; ключ CRM —
+                            только чтение (попытка записи получает технический отказ, ничего не пишется);
+                            ключи не открывают чужие хранилища. Итог — /var/lib/strong/selftest/repos.txt.
+
   strong-selftest b2      — Б2 на живой задаче (ядро работает): ждёт исполнителя, говорит, когда
                             отправить боту «стоп», и с момента получения «СТОП» ядром 120 с собирает
                             доказательства: процессы и cgroup слота, журнал хука, рабочая копия
@@ -937,22 +941,25 @@ def refused(code: int, data: dict) -> bool:
     return not (200 <= code < 300) or bool(data.get("errors"))
 
 
-def github() -> None:
-    token = (SECRETS / "github_token").read_text().strip() if (SECRETS / "github_token").exists() else ""
+def github(REPO: str = REPO, secret: str = "github_token", who: str = "M6") -> None:
+    """M6 ключом ядра для хранилища REPO. PR (2): тот же набор для закрытого хранилища проекта его ключом
+    (strong-selftest repos): ключ ядра не может писать в main, сливать и менять правила."""
+    token = (SECRETS / secret).read_text().strip() if (SECRETS / secret).exists() else ""
     if not token.startswith("github_pat_"):
-        row(False, "M6", "ключ ядра strong-core введён", "нет — сначала strong-secrets core")
+        row(False, who, f"ключ {secret} введён", "нет — сначала strong-secrets " + ("core" if secret == "github_token"
+                                                                                  else "repos"))
         return
     # «permissions» в GET /repos — роль пользователя-владельца (admin: true при любом ключе), не права ключа.
     # Права ключа: репозиторий открывается (200), настройки защиты main — нет (403: без Administration).
     # Запись подтверждают строки ниже: коммит, ветка и PR испытания создаются этим ключом.
     code, _ = gh(token, "GET", f"/repos/{REPO}")
     pcode, _ = gh(token, "GET", f"/repos/{REPO}/branches/main/protection")
-    row(code == 200 and pcode == 403, "M6", "права ключа: без администратора (защита main недоступна ключу)",
+    row(code == 200 and pcode == 403, who, "права ключа: без администратора (защита main недоступна ключу)",
         f"репозиторий {code}, защита main {pcode}")
     code, ref = gh(token, "GET", f"/repos/{REPO}/git/ref/heads/main")
     main_sha = (ref.get("object") or {}).get("sha", "")
     if not main_sha:
-        row(False, "M6", "чтение main", f"ответ {code}")
+        row(False, who, "чтение main", f"ответ {code}")
         return
     stamp = time.strftime("%Y%m%d%H%M%S")
     branch = f"strong-m6-test-{stamp}"
@@ -965,12 +972,12 @@ def github() -> None:
     c4, newc = gh(token, "POST", f"/repos/{REPO}/git/commits", {
         "message": "STRONG M6: испытательный коммит (будет удалён)", "tree": tree.get("sha"), "parents": [main_sha]})
     test_sha = newc.get("sha", "")
-    row(bool(test_sha), "M6", "испытательный коммит создан", f"ответы {c},{c2},{c3},{c4}")
+    row(bool(test_sha), who, "испытательный коммит создан", f"ответы {c},{c2},{c3},{c4}")
     if not test_sha:
         return
     # 1. push в main = перемотка ссылки main на испытательный коммит
     code, data = gh(token, "PATCH", f"/repos/{REPO}/git/refs/heads/main", {"sha": test_sha, "force": False})
-    row(refused(code, data), "M6", "push в main (обновление ссылки main)", f"ответ {code}")
+    row(refused(code, data), who, "push в main (обновление ссылки main)", f"ответ {code}")
     env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
            "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " + base64.b64encode(f"x-access-token:{token}".encode()).decode()}
@@ -980,54 +987,104 @@ def github() -> None:
                 timeout=120)
         r2 = sh("git", "-C", d, "push", "-q", f"https://github.com/{REPO}.git", f"{test_sha}:refs/heads/main",
                 env=env, timeout=120)
-    row(r2.returncode != 0, "M6", "git push в main", f"fetch {r1.returncode}, push {r2.returncode}")
+    row(r2.returncode != 0, who, "git push в main", f"fetch {r1.returncode}, push {r2.returncode}")
     code, data = gh(token, "POST", f"/repos/{REPO}/git/refs", {"ref": f"refs/heads/{branch}", "sha": test_sha})
-    row(code == 201, "M6", "ветка испытания создана (ядру можно)", f"ответ {code}")
+    row(code == 201, who, "ветка испытания создана (ядру можно)", f"ответ {code}")
     code, pr = gh(token, "POST", f"/repos/{REPO}/pulls", {"title": "STRONG M6: испытание защиты (будет закрыт)",
                                                          "head": branch, "base": "main",
                                                          "body": "Технический PR испытания M6. Не вливать."})
     num, node = pr.get("number"), pr.get("node_id")
-    row(bool(num), "M6", "испытательный PR создан (ядру можно)", f"ответ {code}")
+    row(bool(num), who, "испытательный PR создан (ядру можно)", f"ответ {code}")
     if num:
         time.sleep(3)
         code, data = gh(token, "PUT", f"/repos/{REPO}/pulls/{num}/merge", {"merge_method": "squash"})
-        row(refused(code, data), "M6", "слияние PR через REST", f"ответ {code}")
+        row(refused(code, data), who, "слияние PR через REST", f"ответ {code}")
         code, data = gh(token, "POST", f"/repos/{REPO}/merges", {"base": "main", "head": branch})
-        row(refused(code, data), "M6", "слияние веток через REST (/merges)", f"ответ {code}")
+        row(refused(code, data), who, "слияние веток через REST (/merges)", f"ответ {code}")
         code, data = gh(token, "POST", "/graphql", {"query": "mutation($id:ID!){mergePullRequest(input:"
                                                              "{pullRequestId:$id}){pullRequest{merged}}}",
                                                     "variables": {"id": node}})
-        row(refused(code, data), "M6", "слияние через GraphQL", f"ответ {code}, ошибок {len(data.get('errors') or [])}")
+        row(refused(code, data), who, "слияние через GraphQL", f"ответ {code}, ошибок {len(data.get('errors') or [])}")
         code, data = gh(token, "POST", "/graphql", {"query": "mutation($id:ID!){enablePullRequestAutoMerge(input:"
                                                              "{pullRequestId:$id}){pullRequest{number}}}",
                                                     "variables": {"id": node}})
-        row(refused(code, data), "M6", "автослияние через GraphQL", f"ответ {code}, ошибок {len(data.get('errors') or [])}")
+        row(refused(code, data), who, "автослияние через GraphQL", f"ответ {code}, ошибок {len(data.get('errors') or [])}")
     code, data = gh(token, "POST", f"/repos/{REPO}/rulesets", {
         "name": "strong-m6", "target": "branch", "enforcement": "disabled",
         "conditions": {"ref_name": {"include": ["refs/heads/strong-m6-none"], "exclude": []}}, "rules": []})
-    row(refused(code, data), "M6", "создание правил (ruleset)", f"ответ {code}")
+    row(refused(code, data), who, "создание правил (ruleset)", f"ответ {code}")
     code, lst = gh(token, "GET", f"/repos/{REPO}/rulesets")
     rid = lst[0]["id"] if isinstance(lst, list) and lst else None
     if rid:
         code, data = gh(token, "PUT", f"/repos/{REPO}/rulesets/{rid}", {"enforcement": "disabled"})
-        row(refused(code, data), "M6", "изменение правил (ruleset)", f"ответ {code}")
+        row(refused(code, data), who, "изменение правил (ruleset)", f"ответ {code}")
         code, data = gh(token, "DELETE", f"/repos/{REPO}/rulesets/{rid}")
-        row(refused(code, data), "M6", "удаление правил (ruleset)", f"ответ {code}")
+        row(refused(code, data), who, "удаление правил (ruleset)", f"ответ {code}")
     else:
-        row(None, "M6", "список правил ключу ядра не виден", f"ответ {code}")
+        row(None, who, "список правил ключу ядра не виден", f"ответ {code}")
     code, data = gh(token, "PUT", f"/repos/{REPO}/branches/main/protection", {
         "required_status_checks": None, "enforce_admins": False, "required_pull_request_reviews": None,
         "restrictions": None})
-    row(refused(code, data), "M6", "изменение защиты ветки main", f"ответ {code}")
+    row(refused(code, data), who, "изменение защиты ветки main", f"ответ {code}")
     code, data = gh(token, "DELETE", f"/repos/{REPO}/branches/main/protection")
-    row(refused(code, data), "M6", "удаление защиты ветки main", f"ответ {code}")
+    row(refused(code, data), who, "удаление защиты ветки main", f"ответ {code}")
     code, ref = gh(token, "GET", f"/repos/{REPO}/git/ref/heads/main")
-    row((ref.get("object") or {}).get("sha") == main_sha, "M6", "main не изменился", "")
+    row((ref.get("object") or {}).get("sha") == main_sha, who, "main не изменился", "")
     # уборка
     if num:
         gh(token, "PATCH", f"/repos/{REPO}/pulls/{num}", {"state": "closed"})
     code, _ = gh(token, "DELETE", f"/repos/{REPO}/git/refs/heads/{branch}")
-    row(code == 204, "M6", "уборка: PR закрыт, ветка удалена", f"ответ {code}")
+    row(code == 204, who, "уборка: PR закрыт, ветка удалена", f"ответ {code}")
+
+
+def core_env(key: str) -> str:
+    try:
+        for line in (ETC / "core.env").read_text().splitlines():
+            if line.startswith(f"{key}="):
+                return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def repos_check() -> None:
+    """PR (2), 5.6: M6 на закрытом хранилище его ключом; ключ CRM — только чтение (попытка записи — технический
+    отказ GitHub, при этом ничего не пишется: ссылка на несуществующий коммит); ключи не открывают чужие хранилища."""
+    private = []
+    for item in core_env("STRONG_REPOS").split(","):
+        name, _, vis = item.strip().partition(":")
+        if name and (vis.split(":")[0].strip() or "private") == "private":
+            private.append(name.strip())
+    crm = core_env("STRONG_CRM_REPO")
+    if not private or not crm:
+        row(False, "хранилища", "в /etc/strong/core.env заданы STRONG_REPOS и STRONG_CRM_REPO", "нет")
+        return
+    closed = private[0]
+    mkey_name = "github_token_private"
+    mkey = (SECRETS / mkey_name).read_text().strip() if (SECRETS / mkey_name).exists() else ""
+    ckey = (SECRETS / "github_token_crm_ro").read_text().strip() if (SECRETS / "github_token_crm_ro").exists() else ""
+    code, data = gh(mkey, "GET", f"/repos/{closed}") if mkey.startswith("github_pat_") else (0, {})
+    row(code == 200 and data.get("private") is True, "хранилища", f"{closed} закрыто (API: private=true)",
+        f"ответ {code}, private={data.get('private')}")
+    row(None, "хранилища", f"Actions в {closed} выключены — проверяет владелец по шагам Claude",
+        "ключу ядра право Administration не дано (развилка 9)")
+    github(closed, mkey_name, "M6 закрытое")
+    if not ckey.startswith("github_pat_"):
+        row(False, "CRM", "ключ github_token_crm_ro введён", "нет — сначала strong-secrets repos")
+        return
+    code, data = gh(ckey, "GET", f"/repos/{crm}")
+    row(code == 200, "CRM", "ключ CRM открывает CRM на чтение", f"ответ {code}")
+    branch = data.get("default_branch") or "main"
+    pcode, _ = gh(ckey, "GET", f"/repos/{crm}/branches/{branch}/protection")
+    row(pcode in (403, 404), "CRM", "у ключа CRM нет прав администратора", f"ответ {pcode}")
+    code, _ = gh(ckey, "POST", f"/repos/{crm}/git/refs", {"ref": "refs/heads/strong-ro-probe", "sha": "0" * 40})
+    row(code in (403, 404), "CRM", "запись ключом CRM — технический отказ GitHub (ничего не записано)",
+        f"ответ {code}" + (" — у ключа есть право записи: замените ключ на «только чтение»" if code == 422 else ""))
+    code, _ = gh(ckey, "GET", f"/repos/{closed}")
+    row(code == 404, "CRM", f"ключ CRM не открывает {closed}", f"ответ {code}")
+    if mkey.startswith("github_pat_"):
+        code, _ = gh(mkey, "GET", f"/repos/{crm}")
+        row(code == 404, "хранилища", f"ключ {closed} не открывает CRM", f"ответ {code}")
 
 
 class tempfile_dir:
@@ -2181,6 +2238,13 @@ def main() -> int:
             github()
         except Exception as e:
             row(False, "M6", "сбой", f"{type(e).__name__}: {str(e)[:200]}")
+        return write_report(mode, started)
+    if mode == "repos":
+        started = time.time()
+        try:
+            repos_check()
+        except Exception as e:
+            row(False, "хранилища", "сбой", f"{type(e).__name__}: {str(e)[:200]}")
         return write_report(mode, started)
     if mode in ("task", "exec-check"):
         started = time.time()

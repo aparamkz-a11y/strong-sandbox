@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 from dbos import DBOS, SetWorkflowID
 
-from . import gitops, privacy, projects, prompts, roles, schemas, settings as S
+from . import gitops, privacy, projects, prompts, repos, roles, schemas, settings as S
 
 log = logging.getLogger("strong.launch")
 ROLE_POLL_SEC = max(1, int(__import__("os").environ.get("STRONG_ROLE_POLL_SEC", "3")))
@@ -80,8 +80,19 @@ def quiet(task_id: str) -> bool:
 
 
 # ================================================================ запуск ролей (повторяемые шаги)
-def _snapshot(sha: str, limit: int = 40_000) -> str:
-    tree = gitops.read_tar(gitops.archive(sha))
+def task_repo(task_id: str):
+    """Хранилище задачи: у задачи проекта — хранилище проекта (из списка разрешённых), иначе песочница."""
+    pid = ctx.store.card(task_id).get("project")
+    return projects.repo_of(ctx.store, pid) if pid else repos.default()
+
+
+def _kw(r) -> dict:
+    """Аргумент хранилища для gitops: у песочницы — пусто (вызов как до PR (2))."""
+    return {} if r is None or r.default else {"r": r}
+
+
+def _snapshot(sha: str, limit: int = 40_000, r=None) -> str:
+    tree = gitops.read_tar(gitops.archive(sha, **_kw(r)))
     names = sorted(tree.files)
     out = ["Файлы: " + ", ".join(names)]
     used = len(out[0])
@@ -114,7 +125,7 @@ def _owner_texts(task_id: str) -> list[str]:
     return [card.get("text", "")] + list(card.get("owner_texts", []))
 
 
-def _snapshot_base(task_id: str, card: dict, spec: dict) -> str:
+def _snapshot_base(task_id: str, card: dict, spec: dict, r=None) -> str:
     """От какого коммита снимок репозитория для архитекторов. Задача продолжает прошлую — от базы, от которой
     ядро строит работу исполнителя (вершина ветки прошлой задачи), иначе — origin/main."""
     if spec["purpose"] == "verdict" and card.get("continues") and card.get("task_base"):
@@ -123,10 +134,10 @@ def _snapshot_base(task_id: str, card: dict, spec: dict) -> str:
         ct = (spec.get("plan") or {}).get("continues_task") or ""
         if ct and ct != task_id:
             try:
-                return gitops.rev(f"origin/{gitops.branch_name(ct)}")
+                return gitops.rev(f"origin/{gitops.branch_name(ct)}", **_kw(r))
             except gitops.GitError:
                 pass                                    # ветки нет — снимок main, план отклонит ядро
-    return gitops.rev("origin/main")
+    return gitops.rev("origin/main", **_kw(r))
 
 
 def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
@@ -145,19 +156,22 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
     elif role in ("gpt", "claude") and purpose in projects.ARCH_PURPOSES:
-        gitops.fetch()
+        r = projects.arch_repo(task_id, purpose)
+        if purpose not in projects.IMPORT_PURPOSES:
+            gitops.fetch(**_kw(r))
         text, kind, snap_sha = projects.arch_prompt(task_id, purpose, spec)
         job.update(kind="codex" if role == "gpt" else "claude-arch", schema=schemas.SCHEMAS[kind],
                    model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
         if snap_sha:
-            files["snapshot.tar"] = gitops.archive(snap_sha)
+            files["snapshot.tar"] = gitops.archive(snap_sha, **_kw(r))
     elif role in ("gpt", "claude"):
-        gitops.fetch()
-        snap_sha = _snapshot_base(task_id, card, spec)
-        snap = _snapshot(snap_sha)
-        recent = [t for t in st.recent_tasks() if t["id"] != task_id]
+        r = task_repo(task_id)
+        gitops.fetch(**_kw(r))
+        snap_sha = _snapshot_base(task_id, card, spec, r)
+        snap = _snapshot(snap_sha, r=r)
+        recent = [t for t in st.recent_tasks(project=card.get("project")) if t["id"] != task_id]
         attached = st.task_files(task_id)
         if purpose == "plan":
             text = prompts.plan_prompt(card, recent, snap, spec.get("previous"), spec.get("edits") or [],
@@ -175,7 +189,7 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
                    model=S.MODEL_ARCH_GPT if role == "gpt" else S.MODEL_ARCH_CLAUDE,
                    timeout=S.ARCH_TIMEOUT_SEC)
         files["prompt.txt"] = text.encode()
-        files["snapshot.tar"] = gitops.archive(snap_sha)
+        files["snapshot.tar"] = gitops.archive(snap_sha, **_kw(r))
     elif role == "exec" and card.get("kind") == "work":
         gen = spec["gen"]
         own_prev = (card.get("work_versions") or [])[-1:]          # доработка: от своей прошлой версии
@@ -201,7 +215,7 @@ def build_job(task_id: str, job_id: str, spec: dict) -> tuple[dict, dict]:
         job.update(kind="claude-exec", model=S.MODEL_EXEC, gen=gen, timeout=S.EXEC_TIMEOUT_SEC,
                    repo=S.REPO)
         files["prompt.txt"] = text.encode()
-        files["input.tar"] = gitops.archive(base)
+        files["input.tar"] = gitops.archive(base, **_kw(task_repo(task_id)))
     else:
         raise ValueError("неизвестная роль")
     return job, files
@@ -650,7 +664,8 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
         return {"ok": False, "why": "к задаче приложены файлы владельца, а совет выбрал вид «код»: материалы "
                                     "владельца не должны попасть в публичный GitHub. Поставьте задачу заново "
                                     "как работу с файлами"}
-    gitops.fetch()
+    kw = _kw(task_repo(task_id))
+    gitops.fetch(**kw)
     ct = plan.get("continues_task") or ""
     pr_base = "main"
     card = st.card(task_id)
@@ -658,10 +673,10 @@ def step_fix_plan(task_id: str, plan: dict) -> dict:
         # задача проекта: от вершины ветки этапа, PR — в ветку этапа; продолжение задач не нужно
         ct = ""
         pr_base = card["stage_branch"]
-        sha = gitops.remote_sha(pr_base)
+        sha = gitops.remote_sha(pr_base, **kw)
         if not sha:
             return {"ok": False, "why": f"ветки этапа {pr_base} нет на GitHub"}
-        base = gitops.rev(f"origin/{pr_base}")
+        base = gitops.rev(f"origin/{pr_base}", **kw)
     elif ct:
         prev = st.task(ct)
         prev_card = st.card(ct)
@@ -929,16 +944,26 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
     result_path = roles.results_dir() / f"{job_id}.tar"
     if not result_path.exists():
         return {"kind": "refused", "remarks": ["исполнитель не вернул рабочую копию"]}
+    r = repos.default()
     if card.get("project"):          # проект: вид хранилища по API — как в мандате проекта, иначе не отправляем
         proj = st.project(card["project"]) or {}
-        vis = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API).visibility()
-        if proj.get("repo") != S.REPO or vis != proj.get("visibility"):
-            st.log(task_id, "отправка запрещена", why="вид хранилища", repo=S.REPO, visibility=vis,
+        try:
+            r = projects.repo_of(st, card["project"])
+        except gitops.GitError as e:
+            st.log(task_id, "отправка запрещена", why=str(e)[:200])
+            return {"kind": "error", "why": f"{e}: отправка запрещена"}
+        ok, vis = projects.push_allowed(st, card["project"])
+        if r.visibility == "public":
+            vis = gitops.github(r).visibility()
+            ok = vis == proj.get("visibility")
+        if not ok:
+            st.log(task_id, "отправка запрещена", why="вид хранилища", repo=r.name, visibility=vis,
                    mandate=proj.get("visibility"))
-            return {"kind": "error", "why": f"хранилище {S.REPO} — {vis}, а в мандате проекта — "
+            return {"kind": "error", "why": f"хранилище {r.name} — {vis}, а в мандате проекта — "
                                            f"{proj.get('visibility')}: отправка запрещена"}
+    kw = _kw(r)
     base_sha = card[f"exec_base_{gen}"]
-    base = gitops.read_tar(gitops.archive(base_sha))
+    base = gitops.read_tar(gitops.archive(base_sha, **kw))
     result = gitops.read_tar(result_path.read_bytes())
     ch = gitops.compare(base, result, card.get("extra", []))
     remarks: list[str] = []
@@ -958,12 +983,14 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
             remarks.append(f"отчёт не по форме: {err}")
     if not ch.changed and not ch.deleted:
         remarks.append("изменений нет")
-    owner = _owner_texts(task_id)
+    owner, words = projects.privacy_rules(st, card.get("project"))
+    owner = _owner_texts(task_id) if owner is None else owner     # закрытое хранилище — без текстов владельца
     found: set[str] = set()
     for path, (data, _) in ch.changed.items():
-        found.update(privacy.problems(path + "\n" + data.decode(errors="replace"), owner, S.PRIVATE_WORDS))
+        found.update(privacy.problems(path + "\n" + data.decode(errors="replace"), owner, words))
     if found:
-        remarks.append("в изменениях найдено то, чего не должно быть в публичном репозитории: "
+        remarks.append(("в изменениях найдено то, чего не должно быть в хранилище: " if r.visibility == "private"
+                        else "в изменениях найдено то, чего не должно быть в публичном репозитории: ")
                        + ", ".join(sorted(found)) + ". Убери.")
         _incident(task_id, f"исполнитель, запуск {gen}", "запись в публичный репозиторий", ", ".join(sorted(found)),
                   "проверка приватности ядром: отправка не сделана", f"журнал задачи {task_id}")
@@ -972,7 +999,7 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
         return {"kind": "refused", "remarks": remarks}
     summary = (report or {}).get("summary", "")
     title = f"STRONG {task_id}"
-    if summary and not privacy.problems(summary, owner, S.PRIVATE_WORDS):
+    if summary and not privacy.problems(summary, owner, words):
         title += ": " + summary[:70]
     body = "\n".join([f"Создано ядром STRONG. Задача {task_id}, запуск {gen}.",
                       f"Изменено файлов: {len(ch.paths)}: " + ", ".join(f"`{p}`" for p in ch.paths[:30]),
@@ -982,17 +1009,17 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
                         if card.get("continues") else [])
                      + ["Проверка: два архитектора (GPT и Claude) и CI. Влить может только владелец (STRONG MERGE)."])
     for text in (title, body):
-        if privacy.problems(text, owner, S.PRIVATE_WORDS):
+        if privacy.problems(text, owner, words):
             title = f"STRONG {task_id}"
             body = f"Создано ядром STRONG. Задача {task_id}, запуск {gen}. Отчёт: `{rep_path}`."
     message = f"STRONG {task_id}: запуск {gen}"
     try:
         sha = gitops.commit_and_push(task_id, base_sha, ch, message, finished, card.get("pushed_sha"),
-                                     may_retry=lambda: not ctx.is_stopped())
+                                     may_retry=lambda: not ctx.is_stopped(), **kw)
     except gitops.GitError as e:
         ctx.event("push_error", task_id=task_id, error=str(e)[:900])   # начало и конец вывода git
         return {"kind": "error", "why": "push не удался"}
-    gh = gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API)
+    gh = gitops.github(r)
     try:
         pr = gh.create_pr(gitops.branch_name(task_id), card.get("pr_base", "main"), title, body)
     except Exception as e:
@@ -1005,9 +1032,14 @@ def step_submit(task_id: str, gen: int, job_id: str, finished: int) -> dict:
 
 
 @DBOS.step()
-def step_ci(sha: str) -> str:
+def step_ci(sha: str, ref: str = "") -> str:
+    """Проверки GitHub по коммиту — в хранилище задачи или проекта ref (пусто — песочница, как раньше)."""
     try:
-        return gitops.GitHub(S.GITHUB_TOKEN, S.REPO, S.GITHUB_API).checks(sha)
+        r = repos.default()
+        if ref:
+            pid = ref if ref.startswith("P-") else ctx.store.card(ref).get("project")
+            r = projects.repo_of(ctx.store, pid) if pid else r
+        return gitops.github(r).checks(sha)
     except Exception:
         return "none"
 
@@ -1016,7 +1048,7 @@ def wait_ci(task_id: str, sha: str) -> str:
     waited = 0
     state = "none"
     while waited <= S.CI_WAIT_SEC:
-        state = step_ci(sha)
+        state = step_ci(sha, task_id)
         if state in ("success", "failure"):
             return state
         if step_stopped(task_id):
@@ -1035,7 +1067,8 @@ CI_TEXT = {"success": "зелёный", "failure": "красный", "pending": 
 def step_review_input(task_id: str) -> dict:
     card = ctx.store.card(task_id)
     phase(task_id, "проверка")
-    return {"diff": gitops.diff_text(card["task_base"], card["pushed_sha"]), "report": card.get("report")}
+    return {"diff": gitops.diff_text(card["task_base"], card["pushed_sha"], **_kw(task_repo(task_id))),
+            "report": card.get("report")}
 
 
 def wishes_of(verdicts: dict) -> list[str]:
