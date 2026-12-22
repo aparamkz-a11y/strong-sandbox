@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from dbos import DBOS, DBOSConfig, SetWorkflowID
 
-from . import clients, flag, flagkeeper, gitops, importer, launch, memory, projects, recovery, repos, roles
+from . import brief, clients, flag, flagkeeper, gitops, importer, launch, memory, projects, recovery, repos, roles
 from . import settings as S
 from .store import FINAL, Store
 
@@ -345,7 +345,8 @@ def step_hermes(update_id: int, user_text: str) -> dict:
     hermes = clients.Hermes(S.HERMES_URL, S.read_secret_file(S.HERMES_KEY_FILE))
     with _turn_lock:
         note = files_note() if S.LAUNCH else ""
-        content = "\n\n".join(p for p in (user_text, note, turn_marker(update_id)) if p)
+        state = brief.state_brief(store, is_stopped()) if S.LAUNCH else ""   # Р1: факты ядра перед ответом
+        content = "\n\n".join(p for p in (user_text, note, state, turn_marker(update_id)) if p)
         messages = store.last_history(S.HISTORY_TURNS) + [{"role": "user", "content": content}]
         failure = None
         turn_open(update_id)
@@ -735,7 +736,7 @@ def startup_watchdog(stop_event: threading.Event) -> None:
 @DBOS.step()
 def step_send_file_ack(chat_id: int, text: str, update_id: int) -> None:
     mid = tg.send(chat_id, text)
-    store.save_msg_ref(mid, update_id, None, by_bot=True)
+    store.save_msg_ref(chat_id, mid, update_id, None, by_bot=True)
 
 
 @DBOS.step()
@@ -1035,8 +1036,10 @@ def poll_loop(stop_event: threading.Event) -> None:
                 chat = msg.get("chat") or {}
                 user_id, chat_id, chat_type = sender.get("id", 0), chat.get("id", 0), chat.get("type", "")
                 store.save_update(uid, chat_id, chat_type, user_id, text)
-                if S.LAUNCH and not u.get("callback_query"):     # для связи «ответ на сообщение с файлом»
-                    store.save_msg_ref(msg.get("message_id"), uid, (msg.get("reply_to_message") or {}).get("message_id"))
+                # для связи «ответ на сообщение с файлом»: только сообщения владельца, ключ — чат и номер (Р6)
+                if S.LAUNCH and not u.get("callback_query") and from_owner(user_id, chat_id, chat_type):
+                    store.save_msg_ref(chat_id, msg.get("message_id"), uid,
+                                       (msg.get("reply_to_message") or {}).get("message_id"))
                 if voice and not text and voice.get("file_id"):
                     store.save_voice(uid, str(voice["file_id"])[:300], int(voice.get("duration") or 0))
                 if S.LAUNCH and not u.get("callback_query"):
@@ -1078,6 +1081,8 @@ class CoreAPI(BaseHTTPRequestHandler):
         if not self._auth():
             return self._reply(401, {"error": "нет доступа"})
         if self.path == "/status":
+            if S.LAUNCH:                      # Р1: тот же текст состояния, что ядро даёт Hermes перед ответом
+                return self._reply(200, {"text": brief.state_brief(store, is_stopped(), limit=1500)})
             return self._reply(200, {"text": step_status_text()})
         if self.path.startswith("/memory?"):        # поиск по памяти (только чтение, ответ — со ссылкой на файл)
             from urllib.parse import parse_qs, urlparse

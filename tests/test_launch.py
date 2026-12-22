@@ -64,6 +64,14 @@ def report(task_id, summary="калькулятор веса листа и тр�
                        "tests": "pytest: 3 passed"}, ensure_ascii=False)
 
 
+SCOUT_OK = {"answer": "Подходят Kdenlive, Shotcut и OpenShot: все бесплатные и работают на Linux без видеокарты.",
+            "sources": [{"url": "https://kdenlive.org/en/download/", "date": "10.12.2026", "taken": "версия, Linux"},
+                        {"url": "https://shotcut.org/download/", "date": "01.12.2026", "taken": "версия, Linux"},
+                        {"url": "https://www.openshot.org/download/", "date": "прочитано 15.12.2026",
+                         "taken": "Linux, бесплатно"}],
+            "confidence": "высокая", "injections": []}
+
+
 def default_exec(job, files):
     """Исполнитель: добавляет модуль и отчёт; запуск N дописывает строку (видно, что доработка)."""
     t = job["task_id"]
@@ -106,6 +114,10 @@ class World:
         self.tg_files: dict[str, bytes] = {}   # файлы владельца в «Telegram»: номер → содержимое
         self.downloads: list[str] = []          # какие файлы ядро скачало
         self.docs: list[dict] = []              # файлы, которые ядро отправило владельцу
+        # ДОСТРОЙКА-1: разведчик (ответы по очереди), проверка исследования, запросы к Hermes
+        self.scout_answers: list = []
+        self.research_verdicts = lambda n: ACCEPT
+        self.hermes_requests: list[list[dict]] = []
 
     def say_file(self, user: int, name: str, data: bytes, caption: str = "", photo: bool = False):
         with self.lock:
@@ -202,6 +214,17 @@ class World:
                         "usage": {"input_tokens": 900, "output_tokens": 150}}, None
             return {"ok": True, "result": "", "structured": r, "model": "claude-opus-test",
                     "usage": {"input_tokens": 500, "output_tokens": 100}}, None
+        if kind == "scout":                       # разведчик: ответ по схеме текстом JSON (как Codex)
+            assert set(files) == {"prompt.txt"}, files      # ни файлов, ни снимков — только вопрос
+            with self.lock:
+                r = self.scout_answers.pop(0) if self.scout_answers else SCOUT_OK
+            return {"ok": True, "result": r if isinstance(r, str) else json.dumps(r, ensure_ascii=False),
+                    "structured": None, "searches": 2, "usage": {"input_tokens": 700, "output_tokens": 300}}, None
+        if "-research_verdict" in jid:
+            r = self.research_verdicts(int(jid.split("-research_verdict")[1].split("-")[0]))
+            if kind == "codex":
+                return {"ok": True, "result": json.dumps(r, ensure_ascii=False), "structured": None}, None
+            return {"ok": True, "result": "", "structured": r, "usage": {"input_tokens": 500, "output_tokens": 100}}, None
         if kind == "codex" and "-verdict" in jid:
             r = self.verdicts("gpt", int(jid.split("-verdict")[1].split("-")[0]))
             return {"ok": True, "result": r if isinstance(r, str) else json.dumps(r, ensure_ascii=False),
@@ -384,6 +407,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path.endswith("/answerCallbackQuery"):
             return self._json(200, {"ok": True})
         if u.path.endswith("/chat/completions"):
+            with W.lock:
+                W.hermes_requests.append(data.get("messages") or [])
             return self._json(200, {"model": "hermes-agent", "choices": [{"message": {"content": "Ответ Стронга"},
                                                                          "finish_reason": "stop"}]})
         if u.path.endswith("/pulls"):

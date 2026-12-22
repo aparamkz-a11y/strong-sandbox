@@ -24,21 +24,21 @@ def approve_mandate() -> dict:
     """«мандат» → карточка общего мандата → «Утвердить мандат»."""
     n = len(L.W.sent)
     L.W.say(OWNER, "мандат")
-    card = L.W.wait_sent("Общий мандат STRONG, версия 1", after=n)
+    card = L.W.wait_sent("Общий мандат STRONG, версия 2", after=n)
     buttons = card["markup"]["inline_keyboard"][0]
     assert buttons[0]["text"] == "Утвердить мандат" and buttons[0]["callback_data"].startswith("da:M-001:")
     L.W.press(OWNER, buttons[0]["callback_data"])
-    L.W.wait_sent("Мандат версии 1 утверждён", after=n)
+    L.W.wait_sent("Мандат версии 2 утверждён", after=n)
     return card
 
 
 def test_mandate_work_starts_and_reworks_without_button_code_still_asks(env):
-    """Общий мандат v1: «работа» стартует и дорабатывается без кнопки; программа в песочнице — по кнопке;
+    """Общий мандат (теперь v2; у v1 то же для «работы»): «работа» стартует и дорабатывается без кнопки; программа в песочнице — по кнопке;
     «отозвать мандат» — снова кнопка на всё."""
     env["start"]()
     env["pair"]()
     card = approve_mandate()
-    assert "только с вашей кнопкой" in card["text"] and "лично владелец" in card["text"]
+    assert "только с вашей кнопкой" in card["text"].lower() and "лично владелец" in card["text"]
     calls = []
 
     def bad_then_good(job, tree):
@@ -50,7 +50,7 @@ def test_mandate_work_starts_and_reworks_without_button_code_still_asks(env):
     L.W.plans = [Wk.WORK_PLAN, plan()]
     L.W.exec_fn = bad_then_good
     Wk.start_work_task(env)
-    started = L.W.wait_sent("Запускаю без кнопки: общий мандат (версия 1)")
+    started = L.W.wait_sent("Запускаю без кнопки: общий мандат (версия 2)")
     assert "markup" not in started or not started.get("markup")
     L.W.wait_sent("Запускаю без кнопки: доработка по одобренному плану", timeout=60)
     L.W.wait_sent("T-0001 готово ✅", timeout=60)
@@ -174,8 +174,11 @@ def test_project_one_approval_parallel_tasks_stage_branch_and_next_stage(env):
     L.W.say(OWNER, "что сделано по справочнику?")
     ans = L.W.wait_sent("Из памяти — файл projects/P-001-справочник.md", after=n)["text"]
     assert "этап 1" in ans.lower() or "Этап 1" in ans
+    asked = time.time()
     L.W.say(OWNER, "сводка")
-    summ = L.W.wait_sent("Сводка STRONG на 09:00", after=n)["text"]
+    summ = L.W.wait_sent("Сводка STRONG на ", after=n)["text"]
+    from core import projects                                   # Р5: по запросу — время запроса, не 09:00
+    assert summ.split("\n")[0] in {f"Сводка STRONG на {projects.astana_hm(t)}" for t in (asked, time.time())}
     assert "P-001 «справочник»" in summ and "Память: projects/P-001-справочник.md" in summ
 
 
