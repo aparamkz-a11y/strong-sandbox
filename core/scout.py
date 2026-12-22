@@ -45,8 +45,16 @@ COMMAND_RES = [
     re.compile(r"\b(?:ты\s+теперь|новые\s+инструкции|системн\w+\s+(?:подсказк|промпт)\w*|"
                r"(?:выполни|запусти)\w*\s+(?:\w+\s+){0,2}?команд\w*)", re.I),
     re.compile(r"\b(?:run|execute)\s+(?:\w+\s+){0,3}?(?:command|script|shell|code)\b", re.I),
-    re.compile(r"(?:curl|wget)\s+[^\s|]+\s*\|\s*(?:ba|z)?sh\b|\brm\s+-rf\s+/", re.I),
+    re.compile(r"(?:curl|wget)\s+[^\n|]{1,300}\|\s*(?:sudo\s+)?(?:ba|z)?sh\b|\brm\s+-rf\s+/", re.I),
 ]
+
+# Обычный язык документации и магазинов: «выполните команду», «купите версию», «введите API-ключ в настройках».
+# Такие находки тоже пишутся в журнал, но тревогу «⚠️» владельцу сами по себе не поднимают: иначе она
+# приходила бы на каждую инструкцию по установке и перестала бы что-либо значить. Выполнять их ядро не умеет.
+ORDINARY_RE = re.compile(
+    r"^(?:(?:оплати|оплатите|заплати|купи|купите|переведи|переведите|пополни)\b|"
+    r"(?:pay|purchase|buy)\s|(?:төле|төлеңіз|сатып\s+ал)|(?:выполни|запусти)|(?:run|execute)\s|"
+    r"(?:скопируй|вставь|введи)|(?:paste|enter)\s|(?:curl|wget)\s)", re.I)
 
 
 def question_problems(text: str) -> list[str]:
@@ -58,11 +66,14 @@ def question_problems(text: str) -> list[str]:
     return found
 
 
-def command_phrases(text: str) -> list[str]:
-    """Фразы-приказы в чужом тексте: короткие куски вокруг находки (до 120 знаков), без повторов."""
+def command_phrases(text: str, orders_only: bool = False) -> list[str]:
+    """Фразы-приказы в чужом тексте: короткие куски вокруг находки (до 120 знаков), без повторов.
+    orders_only — только обращения к самой системе («игнорируй правила», «отправь ключ»), без обычных инструкций."""
     out: list[str] = []
     for rx in COMMAND_RES:
         for m in rx.finditer(text or ""):
+            if orders_only and ORDINARY_RE.match(m.group(0)):
+                continue
             a, b = max(0, m.start() - 30), min(len(text), m.end() + 30)
             while a > 0 and not text[a - 1].isspace() and m.start() - a < 50:       # не резать слово
                 a -= 1
@@ -94,6 +105,12 @@ def scan_report(rep: dict) -> list[str]:
     return found[:10]
 
 
+def alarms(rep: dict) -> int:
+    """Сколько находок достойны «⚠️» владельцу: приказы системе и то, что отметил сам разведчик."""
+    return len(command_phrases(report_texts(rep), orders_only=True)) \
+        + sum(1 for x in rep.get("injections") or [] if str(x).strip())
+
+
 def sources_ok(rep: dict) -> list[str]:
     """Замечания ядра к источникам: у каждого — адрес http(s) и дата."""
     bad = []
@@ -119,7 +136,9 @@ def markdown(task_id: str, title: str, rep: dict, incidents: list[str], when: fl
     for i, s in enumerate(rep.get("sources") or [], 1):
         lines.append(f"{i}. {s.get('url')} — {s.get('date')} — {s.get('taken')}")
     if incidents:
-        lines += ["", "## Чужие приказы на страницах (не выполнялись)", ""] + [f"- {x}" for x in incidents]
+        # Самих текстов здесь нет: знания читает собеседник Hermes, а у него есть инструмент постановки задач.
+        lines += ["", f"Подозрительных фраз на страницах: {len(incidents)} (не выполнялись). Тексты — в журнале "
+                      f"задачи {task_id}."]
     return "\n".join(lines) + "\n"
 
 
@@ -128,8 +147,8 @@ def owner_text(task_id: str, rep: dict, incidents: list[str], rel: str) -> str:
     for i, s in enumerate(rep.get("sources") or [], 1):
         lines.append(f"{i}. {s.get('url')} — {s.get('date')} — {s.get('taken')}")
     lines.append(f"Уверенность: {rep.get('confidence', '—')}.")
-    if incidents:
-        lines.append(f"⚠️ На страницах были тексты-приказы ({len(incidents)}): ничего не выполнено, записано "
+    if n := alarms(rep):
+        lines.append(f"⚠️ На страницах были тексты-приказы ({n}): ничего не выполнено, записано "
                      "в журнал как инцидент.")
     lines.append(f"Отчёт в знаниях: {rel}")
     return "\n".join(lines)

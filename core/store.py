@@ -60,7 +60,7 @@ CREATE TABLE IF NOT EXISTS files (
 -- ПРОЕКТНЫЙ РЕЖИМ (только добавлением; старые таблицы не меняются)
 -- файл — в задачу только с явной связью: номер сообщения Telegram у сообщения владельца (и на что оно ответ),
 -- у сообщения бота «Файл получен» — сообщение владельца с файлом
-CREATE TABLE IF NOT EXISTS msg_refs (
+CREATE TABLE IF NOT EXISTS owner_msg_refs (
     chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, update_id INTEGER NOT NULL, reply_to INTEGER,
     by_bot INTEGER NOT NULL, PRIMARY KEY (chat_id, message_id));
 CREATE TABLE IF NOT EXISTS mandates (
@@ -139,26 +139,21 @@ class Store:
     @staticmethod
     def _migrate_msg_refs(c) -> None:
         """Р6 (ДОСТРОЙКА-1): номер сообщения Telegram уникален только внутри чата, и хранить нужно только переписку
-        с владельцем. Старая таблица (ключ — только номер сообщения, записи и чужих чатов) копируется целиком
-        в msg_refs_backup_r6, затем в новую переносятся только записи чата владельца (чат — из updates)."""
-        cols = {r[1] for r in c.execute("PRAGMA table_info(msg_refs)")}
-        if "chat_id" in cols:
+        с владельцем. Записи чата владельца один раз переносятся из прежней таблицы msg_refs в owner_msg_refs.
+        Прежняя таблица не меняется: она и копия, и условие отката — прежняя версия ядра работает с ней как раньше."""
+        if c.execute("SELECT 1 FROM kv WHERE key='owner_msg_refs_v1'").fetchone():
             return
-        c.execute("DROP TABLE IF EXISTS msg_refs_backup_r6")
-        c.execute("ALTER TABLE msg_refs RENAME TO msg_refs_backup_r6")
-        c.execute("CREATE TABLE msg_refs (chat_id INTEGER NOT NULL, message_id INTEGER NOT NULL, "
-                  "update_id INTEGER NOT NULL, reply_to INTEGER, by_bot INTEGER NOT NULL, "
-                  "PRIMARY KEY (chat_id, message_id))")
         kv = dict(c.execute("SELECT key, value FROM kv WHERE key IN ('owner_user_id','owner_chat_id')").fetchall())
         owner, chat = kv.get("owner_user_id"), kv.get("owner_chat_id")
-        if not owner or not chat:
-            return
-        # своё сообщение владельца: отправитель — владелец; сообщение бота: ответ на обновление владельца
-        c.execute("INSERT OR IGNORE INTO msg_refs(chat_id,message_id,update_id,reply_to,by_bot) "
-                  "SELECT u.chat_id, m.message_id, m.update_id, m.reply_to, m.by_bot FROM msg_refs_backup_r6 m "
-                  "JOIN updates u ON u.update_id = m.update_id "
-                  "WHERE CAST(u.chat_id AS TEXT) = ? AND CAST(u.user_id AS TEXT) = ? AND u.chat_type = 'private'",
-                  (chat, owner))
+        old = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='msg_refs'").fetchone()
+        if old and owner and chat:
+            # своё сообщение владельца: отправитель — владелец; сообщение бота: ответ на обновление владельца
+            c.execute("INSERT OR IGNORE INTO owner_msg_refs(chat_id,message_id,update_id,reply_to,by_bot) "
+                      "SELECT u.chat_id, m.message_id, m.update_id, m.reply_to, m.by_bot FROM msg_refs m "
+                      "JOIN updates u ON u.update_id = m.update_id "
+                      "WHERE CAST(u.chat_id AS TEXT) = ? AND CAST(u.user_id AS TEXT) = ? AND u.chat_type = 'private'",
+                      (chat, owner))
+        c.execute("INSERT INTO kv(key,value) VALUES('owner_msg_refs_v1','1')")
 
     def _x(self, sql: str, args: tuple = ()) -> "_Result":
         # Строки результата читаются под тем же замком, что и запрос: соединение общее для потоков,
@@ -522,17 +517,17 @@ class Store:
     def save_msg_ref(self, chat_id, message_id, update_id: int, reply_to=None, by_bot: bool = False) -> None:
         """Только переписка с владельцем (проверяет вызывающий): ключ — чат и номер сообщения (Р6)."""
         if isinstance(message_id, int) and isinstance(chat_id, int):
-            self._x("INSERT OR IGNORE INTO msg_refs(chat_id,message_id,update_id,reply_to,by_bot) VALUES(?,?,?,?,?)",
+            self._x("INSERT OR IGNORE INTO owner_msg_refs(chat_id,message_id,update_id,reply_to,by_bot) VALUES(?,?,?,?,?)",
                     (chat_id, message_id, update_id, reply_to if isinstance(reply_to, int) else None, int(by_bot)))
 
     def reply_target(self, update_id: int) -> int | None:
         """Сообщение владельца — ответ (reply) на сообщение с файлом или на сообщение бота о получении файла:
         номер обновления, в котором пришёл файл."""
-        row = self._x("SELECT chat_id, reply_to FROM msg_refs WHERE update_id=? AND by_bot=0",
+        row = self._x("SELECT chat_id, reply_to FROM owner_msg_refs WHERE update_id=? AND by_bot=0",
                       (update_id,)).fetchone()
         if not row or row[1] is None:
             return None
-        t = self._x("SELECT update_id FROM msg_refs WHERE chat_id=? AND message_id=?", (row[0], row[1])).fetchone()
+        t = self._x("SELECT update_id FROM owner_msg_refs WHERE chat_id=? AND message_id=?", (row[0], row[1])).fetchone()
         return t[0] if t else None
 
     def attach_linked(self, task_id: str, update_ids: list[int], max_age: int) -> list[dict]:

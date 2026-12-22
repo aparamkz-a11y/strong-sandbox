@@ -1313,7 +1313,11 @@ def step_scout_ask(task_id: str, gen: int, remarks: list) -> dict:
     st = ctx.store
     card = st.card(task_id)
     today = time.strftime("%d.%m.%Y", time.gmtime(time.time() + 5 * 3600))
-    text = prompts.scout_prompt(card, card["plan"], list(remarks), today)
+    # замечание проверки может цитировать страницу (почта, телефон фирмы): такое замечание не отправляется,
+    # но и задачу не роняет; сам вопрос и план проверяются целиком ниже
+    remarks = [r if not scout.question_problems(r) else "часть замечания скрыта ядром: проверь ответ и источники"
+               for r in remarks]
+    text = prompts.scout_prompt(card, card["plan"], remarks, today)
     bad = scout.question_problems(text)
     if bad:
         st.log(task_id, "вопрос разведчику не отправлен", why=sorted(set(bad)))

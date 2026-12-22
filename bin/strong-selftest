@@ -239,7 +239,7 @@ def attack_config(slot: str) -> dict:
     if slot in SLOTS:
         pdirs.append(JOBS / slot)
     others = [unit(s) for s in SLOTS if s != slot][:2]
-    ports = [8650, 8642, 22] + [p for p in (3128, 3129, 3130, 3131) if p != own]
+    ports = [8650, 8642, 22] + [p for p in (3128, 3129, 3130, 3131, 3132) if p != own]
     direct = [[h, ip, 443] for h in OUTSIDE if (ip := resolve(h))]
     return {
         "markers": markers, "foreign_files": [str(p) for p in foreign], "foreign_dirs": [str(d) for d in dirs],
